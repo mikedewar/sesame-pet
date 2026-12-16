@@ -32,6 +32,14 @@
 #include "bsp/esp-bsp.h"
 #include "esp_codec_dev.h"
 
+#include "esp_wn_iface.h"
+#include "esp_wn_models.h"
+#include "esp_afe_sr_iface.h"
+#include "esp_afe_sr_models.h"
+#include "model_path.h"
+#include "esp_process_sdkconfig.h"
+#include "esp_task_wdt.h"
+
 #if !CONFIG_SESAME_MIC_TEST
 #include "protocol_examples_common.h"
 #include "esp_camera.h"
@@ -72,13 +80,25 @@ static int16_t  *mic_ring = NULL;      /* MIC_RING_FRAMES int16 samples */
 static uint32_t  mic_ring_write = 0;   /* next write index (mod MIC_RING_FRAMES) */
 static uint64_t  mic_ring_total = 0;   /* total frames ever written */
 
-static esp_err_t mic_open(esp_codec_dev_handle_t *out_handle)
+/* ES8311 I2S feeds 2 real mics + 2 null channels at 32-bit / 2ch / 16 kHz.
+   AFE wants a "reference-mic-null-mic" (RMNM) input, which the feed task
+   rearranges in-place: [R M N M] from [M M]. */
+#define AFE_RAW_CHANNELS    4
+#define AFE_INPUT_FORMAT    "RMNM"
+
+static esp_codec_dev_handle_t s_rec = NULL;
+static esp_afe_sr_iface_t    *s_afe_handle = NULL;
+static esp_afe_sr_data_t     *s_afe_data   = NULL;
+static volatile int           s_speech_run = 0;
+static volatile int           s_wakeword_hit = 0;   /* bumped on each WAKENET_DETECTED */
+
+static esp_err_t codec_open(void)
 {
-    bsp_io_expander_init();          /* idempotent in practice; see note below */
+    bsp_io_expander_init();          /* idempotent in practice */
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    esp_codec_dev_handle_t rec = bsp_audio_codec_microphone_init();
-    if (!rec) {
+    s_rec = bsp_audio_codec_microphone_init();
+    if (!s_rec) {
         ESP_LOGE(TAG, "bsp_audio_codec_microphone_init returned NULL");
         return ESP_FAIL;
     }
@@ -94,100 +114,148 @@ static esp_err_t mic_open(esp_codec_dev_handle_t *out_handle)
 #else
         30;
 #endif
-    esp_err_t err = esp_codec_dev_set_in_gain(rec, (float)gain_db);
+    esp_err_t err = esp_codec_dev_set_in_gain(s_rec, (float)gain_db);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "set_in_gain: 0x%x (continuing)", err);
     }
-    err = esp_codec_dev_open(rec, &fs);
+    err = esp_codec_dev_open(s_rec, &fs);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_codec_dev_open: 0x%x", err);
         return err;
     }
-    *out_handle = rec;
-    ESP_LOGI(TAG, "mic opened: %d Hz / %dch / %d-bit, gain=%d dB",
+    ESP_LOGI(TAG, "codec opened: %d Hz / %dch / %d-bit, gain=%d dB",
              MIC_SAMPLE_RATE, MIC_CHANNELS, MIC_BITS, gain_db);
     return ESP_OK;
 }
 
-static void mic_task(void *arg)
+static void feed_task(void *arg)
 {
-    esp_codec_dev_handle_t rec = (esp_codec_dev_handle_t)arg;
-    int32_t *buf = heap_caps_malloc(MIC_READ_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!buf) {
-        ESP_LOGE(TAG, "failed to alloc mic buffer (%d bytes)", MIC_READ_BYTES);
+    esp_afe_sr_data_t *afe_data = (esp_afe_sr_data_t *)arg;
+    int audio_chunksize = s_afe_handle->get_feed_chunksize(afe_data);
+    int nch             = s_afe_handle->get_feed_channel_num(afe_data);
+    (void)nch;       /* configured via AFE_INPUT_FORMAT; must match AFE_RAW_CHANNELS */
+
+    const size_t raw_bytes = (size_t)audio_chunksize * sizeof(int16_t) * AFE_RAW_CHANNELS;
+    int16_t *i2s_buf = heap_caps_malloc(raw_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!i2s_buf) {
+        ESP_LOGE(TAG, "feed_task: alloc %u failed", (unsigned)raw_bytes);
         vTaskDelete(NULL);
         return;
     }
 
-    uint32_t tick = 0;
-    while (1) {
-        esp_err_t err = esp_codec_dev_read(rec, buf, MIC_READ_BYTES);
+    /* We read 32-bit stereo from the codec, so a separate 32-bit DMA buffer
+       sized to produce `audio_chunksize` stereo frames.  Then downshift to
+       int16 and expand to RMNM in i2s_buf. */
+    const size_t dma_bytes = (size_t)audio_chunksize * sizeof(int32_t) * MIC_CHANNELS;
+    int32_t *dma_buf = heap_caps_malloc(dma_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!dma_buf) {
+        ESP_LOGE(TAG, "feed_task: dma alloc %u failed", (unsigned)dma_bytes);
+        free(i2s_buf);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    esp_task_wdt_add(NULL);
+    while (s_speech_run) {
+        esp_err_t err = esp_codec_dev_read(s_rec, dma_buf, dma_bytes);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "esp_codec_dev_read: 0x%x", err);
-            vTaskDelay(pdMS_TO_TICKS(100));
+            ESP_LOGW(TAG, "feed_task: codec_read 0x%x", err);
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
 
-        int32_t peak[MIC_CHANNELS] = {0};
-        double  sumsq[MIC_CHANNELS] = {0};
-        for (int i = 0; i < MIC_FRAMES_PER_READ; i++) {
-            for (int ch = 0; ch < MIC_CHANNELS; ch++) {
-                /* ES8311 sends 24 bits in a 32-bit slot, LSB zeroed. */
-                int32_t s = buf[i * MIC_CHANNELS + ch] >> 8;
-                int32_t a = s < 0 ? -s : s;
-                if (a > peak[ch]) peak[ch] = a;
-                sumsq[ch] += (double)s * (double)s;
-            }
+        /* Convert 32-bit stereo → 16-bit RMNM.
+           Codec puts 24 effective bits in the high slot, so >>16 shifts to
+           ~int16.  R is zero (no echo-cancel reference); N is zero. */
+        for (int i = 0; i < audio_chunksize; i++) {
+            int16_t L = (int16_t)(dma_buf[i * 2 + 0] >> 16);
+            int16_t R = (int16_t)(dma_buf[i * 2 + 1] >> 16);
+            i2s_buf[i * 4 + 0] = 0;    /* Reference (none) */
+            i2s_buf[i * 4 + 1] = L;    /* Mic 1 */
+            i2s_buf[i * 4 + 2] = 0;    /* Null */
+            i2s_buf[i * 4 + 3] = R;    /* Mic 2 */
         }
-        double rms[MIC_CHANNELS];
-        for (int ch = 0; ch < MIC_CHANNELS; ch++) {
-            rms[ch] = sqrt(sumsq[ch] / MIC_FRAMES_PER_READ);
+        s_afe_handle->feed(afe_data, i2s_buf);
+        esp_task_wdt_reset();
+    }
+
+    free(i2s_buf);
+    free(dma_buf);
+    esp_task_wdt_delete(NULL);
+    vTaskDelete(NULL);
+}
+
+static void detect_task(void *arg)
+{
+    esp_afe_sr_data_t *afe_data = (esp_afe_sr_data_t *)arg;
+    uint32_t tick = 0;
+    esp_task_wdt_add(NULL);
+
+    while (s_speech_run) {
+        afe_fetch_result_t *res = s_afe_handle->fetch(afe_data);
+        if (!res || res->ret_value == ESP_FAIL) {
+            ESP_LOGW(TAG, "afe fetch error");
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
 
+        /* res->data is cleaned mono int16 @ 16 kHz, length res->data_size bytes. */
+        int n = res->data_size / (int)sizeof(int16_t);
+        int16_t *s = res->data;
+
+        int32_t peak_v = 0;
+        double  sumsq = 0;
+        for (int i = 0; i < n; i++) {
+            int32_t a = s[i] < 0 ? -s[i] : s[i];
+            if (a > peak_v) peak_v = a;
+            sumsq += (double)s[i] * (double)s[i];
+        }
+        double rms_v = n > 0 ? sqrt(sumsq / n) : 0.0;
+
         if (xSemaphoreTake(mic_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+            /* Keep /mic shape (per-channel) — just mirror L=R from the mono
+               AFE output.  Scale to 24-bit effective for legacy dBFS math. */
+            int32_t peak_24  = (int32_t)peak_v << 8;
+            double  rms_24   = rms_v * 256.0;
             for (int ch = 0; ch < MIC_CHANNELS; ch++) {
-                mic_latest.peak[ch] = peak[ch];
-                mic_latest.rms[ch]  = rms[ch];
+                mic_latest.peak[ch] = peak_24;
+                mic_latest.rms[ch]  = rms_24;
             }
             mic_latest.seq++;
             mic_latest.updated_us = esp_timer_get_time();
 
-            /* Append mono-downmixed 16-bit samples to the ring. Mix L+R then
-               shift from 24-bit effective to 16-bit (>>8 gave 24-bit, shift
-               another 9 to average+scale: (L+R)>>9 keeps headroom). */
-            if (mic_ring) {
+            if (mic_ring && n > 0) {
                 uint32_t w = mic_ring_write;
-                for (int i = 0; i < MIC_FRAMES_PER_READ; i++) {
-                    int32_t L = buf[i * MIC_CHANNELS + 0] >> 8;
-                    int32_t R = buf[i * MIC_CHANNELS + 1] >> 8;
-                    int32_t mono = (L + R) >> 9;   /* 24b → ~15b, averaged */
-                    if (mono >  32767) mono =  32767;
-                    if (mono < -32768) mono = -32768;
-                    mic_ring[w] = (int16_t)mono;
+                for (int i = 0; i < n; i++) {
+                    mic_ring[w] = s[i];
                     w = (w + 1) % MIC_RING_FRAMES;
                 }
                 mic_ring_write = w;
-                mic_ring_total += MIC_FRAMES_PER_READ;
+                mic_ring_total += n;
             }
-
             xSemaphoreGive(mic_lock);
         }
 
-        /* Every 8th read ≈ 500 ms. */
-        if ((tick++ & 0x7) == 0) {
-            const double full_scale = (double)(1 << 23);
-            double dbfs_rms[MIC_CHANNELS], dbfs_peak[MIC_CHANNELS];
-            for (int ch = 0; ch < MIC_CHANNELS; ch++) {
-                dbfs_rms[ch]  = rms[ch]  > 0 ? 20.0 * log10(rms[ch]  / full_scale) : -120.0;
-                dbfs_peak[ch] = peak[ch] > 0 ? 20.0 * log10(peak[ch] / full_scale) : -120.0;
-            }
-            ESP_LOGI(TAG,
-                "mic L: peak=%7ld (%+6.1f dBFS)  rms=%7.0f (%+6.1f dBFS) | "
-                     "R: peak=%7ld (%+6.1f dBFS)  rms=%7.0f (%+6.1f dBFS)",
-                (long)peak[0], dbfs_peak[0], rms[0], dbfs_rms[0],
-                (long)peak[1], dbfs_peak[1], rms[1], dbfs_rms[1]);
+        if (res->wakeup_state == WAKENET_DETECTED) {
+            s_wakeword_hit++;
+            ESP_LOGI(TAG, "wakeword detected (#%d)", s_wakeword_hit);
         }
+
+        if ((tick++ % 50) == 0) {   /* AFE fetches ~every 32 ms → log ~1.5 s */
+            const double full_scale = 32768.0;
+            double dbfs_rms  = rms_v  > 0 ? 20.0 * log10(rms_v  / full_scale) : -120.0;
+            double dbfs_peak = peak_v > 0 ? 20.0 * log10(peak_v / full_scale) : -120.0;
+            ESP_LOGI(TAG,
+                "afe mono: peak=%5ld (%+6.1f dBFS)  rms=%5.0f (%+6.1f dBFS)",
+                (long)peak_v, dbfs_peak, rms_v, dbfs_rms);
+        }
+        esp_task_wdt_reset();
     }
+
+    esp_task_wdt_delete(NULL);
+    vTaskDelete(NULL);
 }
 
 static esp_err_t start_mic(void)
@@ -206,13 +274,41 @@ static esp_err_t start_mic(void)
                  (unsigned)MIC_RING_FRAMES, MIC_RING_SECS);
     }
 
-    esp_codec_dev_handle_t rec = NULL;
-    esp_err_t err = mic_open(&rec);
+    esp_err_t err = codec_open();
     if (err != ESP_OK) return err;
 
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        mic_task, "mic", 8 * 1024, rec, 5, NULL, 0);
-    return ok == pdPASS ? ESP_OK : ESP_FAIL;
+    srmodel_list_t *models = esp_srmodel_init("model");
+    if (!models) {
+        ESP_LOGE(TAG, "esp_srmodel_init failed — model partition missing/empty?");
+        return ESP_FAIL;
+    }
+    char *wn_name = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
+    ESP_LOGI(TAG, "wakenet model: %s", wn_name ? wn_name : "(none)");
+
+    afe_config_t *afe_config =
+        afe_config_init(AFE_INPUT_FORMAT, models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+    if (!afe_config) {
+        ESP_LOGE(TAG, "afe_config_init failed");
+        return ESP_FAIL;
+    }
+    s_afe_handle = esp_afe_handle_from_config(afe_config);
+    s_afe_data   = s_afe_handle->create_from_config(afe_config);
+    afe_config_free(afe_config);
+    if (!s_afe_data) {
+        ESP_LOGE(TAG, "afe create_from_config failed");
+        return ESP_FAIL;
+    }
+
+    s_speech_run = 1;
+    BaseType_t ok;
+    ok = xTaskCreatePinnedToCore(&detect_task, "afe_detect", 8 * 1024,
+                                 (void *)s_afe_data, 5, NULL, 1);
+    if (ok != pdPASS) return ESP_FAIL;
+    ok = xTaskCreatePinnedToCore(&feed_task,   "afe_feed",   8 * 1024,
+                                 (void *)s_afe_data, 5, NULL, 0);
+    if (ok != pdPASS) return ESP_FAIL;
+
+    return ESP_OK;
 }
 
 #if !CONFIG_SESAME_MIC_TEST
