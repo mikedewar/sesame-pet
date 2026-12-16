@@ -19,6 +19,24 @@ menu "Sesame-pet configuration"
             ES8311 PGA gain. 42 dB is the vendor esp-sr default; 30 dB is a
             safer starting point that avoids clipping on close speech.
 
+    config SESAME_WHISPER_SERVE_URL
+        string "whisper-serve URL for on-demand transcription"
+        default "http://pi-diane:8780/transcribe"
+        help
+            Full URL that the firmware POSTs captured WAV utterances to after
+            a wake-word hit. The service at the other end is
+            ~/bin/whisper-serve on pi-diane (user systemd unit).
+
+    config SESAME_UTTERANCE_MAX_SECS
+        int "Max utterance length to record after wake-word (seconds)"
+        default 5
+        range 1 10
+
+    config SESAME_UTTERANCE_SILENCE_MS
+        int "Trailing silence that ends the utterance (ms)"
+        default 800
+        range 200 3000
+
 endmenu
 
 menu "Example Configuration"

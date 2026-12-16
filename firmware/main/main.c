@@ -40,6 +40,8 @@
 #include "esp_process_sdkconfig.h"
 #include "esp_task_wdt.h"
 
+#include "esp_http_client.h"
+
 #if !CONFIG_SESAME_MIC_TEST
 #include "protocol_examples_common.h"
 #include "esp_camera.h"
@@ -186,10 +188,143 @@ static void feed_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* ============================================================ */
+/*  Utterance capture → POST to whisper-serve                   */
+/* ============================================================ */
+
+#ifndef CONFIG_SESAME_WHISPER_SERVE_URL
+#define CONFIG_SESAME_WHISPER_SERVE_URL "http://pi-diane:8780/transcribe"
+#endif
+#ifndef CONFIG_SESAME_UTTERANCE_MAX_SECS
+#define CONFIG_SESAME_UTTERANCE_MAX_SECS 5
+#endif
+#ifndef CONFIG_SESAME_UTTERANCE_SILENCE_MS
+#define CONFIG_SESAME_UTTERANCE_SILENCE_MS 800
+#endif
+
+#define UTT_MAX_FRAMES  (MIC_SAMPLE_RATE * CONFIG_SESAME_UTTERANCE_MAX_SECS)
+#define UTT_WAV_HDR     44
+#define UTT_WAV_BYTES   (UTT_WAV_HDR + UTT_MAX_FRAMES * (int)sizeof(int16_t))
+
+/* Capture state. detect_task owns writes; a one-shot post_task consumes once. */
+typedef enum {
+    UTT_IDLE = 0,
+    UTT_RECORDING,
+    UTT_POSTING,
+} utt_state_t;
+
+static volatile utt_state_t s_utt_state = UTT_IDLE;
+static int16_t  *s_utt_buf = NULL;        /* PSRAM; reused across utterances */
+static uint32_t  s_utt_write = 0;         /* samples written so far */
+static uint32_t  s_utt_silence_frames = 0;/* consecutive VAD-silent samples */
+
+static void wav_fill_header(uint8_t *hdr, uint32_t pcm_bytes, uint32_t sample_rate)
+{
+    uint32_t riff_size = 36 + pcm_bytes;
+    memcpy(hdr + 0,  "RIFF", 4);
+    hdr[4] = riff_size & 0xff;
+    hdr[5] = (riff_size >> 8) & 0xff;
+    hdr[6] = (riff_size >> 16) & 0xff;
+    hdr[7] = (riff_size >> 24) & 0xff;
+    memcpy(hdr + 8,  "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    hdr[16] = 16; hdr[17] = 0; hdr[18] = 0; hdr[19] = 0;   /* fmt size */
+    hdr[20] = 1;  hdr[21] = 0;                             /* PCM */
+    hdr[22] = 1;  hdr[23] = 0;                             /* mono */
+    hdr[24] = sample_rate & 0xff;
+    hdr[25] = (sample_rate >> 8) & 0xff;
+    hdr[26] = (sample_rate >> 16) & 0xff;
+    hdr[27] = (sample_rate >> 24) & 0xff;
+    uint32_t byte_rate = sample_rate * 2;
+    hdr[28] = byte_rate & 0xff;
+    hdr[29] = (byte_rate >> 8) & 0xff;
+    hdr[30] = (byte_rate >> 16) & 0xff;
+    hdr[31] = (byte_rate >> 24) & 0xff;
+    hdr[32] = 2; hdr[33] = 0;                              /* block align */
+    hdr[34] = 16; hdr[35] = 0;                             /* bits/sample */
+    memcpy(hdr + 36, "data", 4);
+    hdr[40] = pcm_bytes & 0xff;
+    hdr[41] = (pcm_bytes >> 8) & 0xff;
+    hdr[42] = (pcm_bytes >> 16) & 0xff;
+    hdr[43] = (pcm_bytes >> 24) & 0xff;
+}
+
+/* Runs on a short-lived task so we don't block AFE while whisper churns on
+   the Pi (~7s on base.en).  `arg` is the sample count (as uintptr_t) to pull
+   out of s_utt_buf. */
+static void post_task(void *arg)
+{
+    uint32_t n_frames = (uint32_t)(uintptr_t)arg;
+    if (!s_utt_buf || n_frames == 0) {
+        ESP_LOGW(TAG, "post_task: nothing to send");
+        s_utt_state = UTT_IDLE;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    uint32_t pcm_bytes = n_frames * (uint32_t)sizeof(int16_t);
+    uint32_t total     = UTT_WAV_HDR + pcm_bytes;
+    uint8_t  hdr[UTT_WAV_HDR];
+    wav_fill_header(hdr, pcm_bytes, MIC_SAMPLE_RATE);
+
+    esp_http_client_config_t cfg = {
+        .url               = CONFIG_SESAME_WHISPER_SERVE_URL,
+        .method            = HTTP_METHOD_POST,
+        .timeout_ms        = 30000,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        ESP_LOGE(TAG, "http_client_init failed");
+        s_utt_state = UTT_IDLE;
+        vTaskDelete(NULL);
+        return;
+    }
+    esp_http_client_set_header(client, "Content-Type", "audio/wav");
+
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t err = esp_http_client_open(client, total);
+    if (err == ESP_OK) {
+        esp_http_client_write(client, (const char *)hdr, UTT_WAV_HDR);
+        esp_http_client_write(client, (const char *)s_utt_buf, pcm_bytes);
+        int64_t clen = esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        char body[512] = {0};
+        int rd = esp_http_client_read_response(client, body, sizeof(body) - 1);
+        if (rd < 0) rd = 0;
+        body[rd] = 0;
+        int64_t elapsed_ms = (esp_timer_get_time() - t0) / 1000;
+        ESP_LOGI(TAG,
+            "whisper POST: %u bytes, status=%d, %lld ms, clen=%lld",
+            (unsigned)total, status, elapsed_ms, (long long)clen);
+        ESP_LOGI(TAG, "whisper reply: %s", body);
+    } else {
+        ESP_LOGE(TAG, "http_client_open: %s", esp_err_to_name(err));
+    }
+
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    s_utt_state = UTT_IDLE;
+    vTaskDelete(NULL);
+}
+
 static void detect_task(void *arg)
 {
     esp_afe_sr_data_t *afe_data = (esp_afe_sr_data_t *)arg;
     uint32_t tick = 0;
+    const uint32_t silence_target = (uint32_t)MIC_SAMPLE_RATE *
+                                    (uint32_t)CONFIG_SESAME_UTTERANCE_SILENCE_MS / 1000;
+
+    /* One-time utterance buffer in PSRAM; survives the lifetime of the task. */
+    s_utt_buf = heap_caps_malloc(UTT_MAX_FRAMES * sizeof(int16_t),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_utt_buf) {
+        ESP_LOGW(TAG, "utterance buffer alloc failed (%u bytes); POST disabled",
+                 (unsigned)(UTT_MAX_FRAMES * sizeof(int16_t)));
+    } else {
+        ESP_LOGI(TAG, "utterance buffer: %u frames (%d s) in PSRAM",
+                 (unsigned)UTT_MAX_FRAMES, CONFIG_SESAME_UTTERANCE_MAX_SECS);
+    }
+
     esp_task_wdt_add(NULL);
 
     while (s_speech_run) {
@@ -238,9 +373,52 @@ static void detect_task(void *arg)
             xSemaphoreGive(mic_lock);
         }
 
+        /* Utterance capture.  Only start if we're idle AND have a buffer AND
+           previous POST has finished (state back to IDLE). */
         if (res->wakeup_state == WAKENET_DETECTED) {
             s_wakeword_hit++;
             ESP_LOGI(TAG, "wakeword detected (#%d)", s_wakeword_hit);
+            if (s_utt_buf && s_utt_state == UTT_IDLE) {
+                s_utt_write = 0;
+                s_utt_silence_frames = 0;
+                s_utt_state = UTT_RECORDING;
+                ESP_LOGI(TAG, "utterance capture: start");
+            }
+        }
+
+        if (s_utt_state == UTT_RECORDING && s_utt_buf) {
+            int to_copy = n;
+            if (s_utt_write + (uint32_t)to_copy > UTT_MAX_FRAMES) {
+                to_copy = (int)(UTT_MAX_FRAMES - s_utt_write);
+            }
+            if (to_copy > 0) {
+                memcpy(&s_utt_buf[s_utt_write], s, to_copy * sizeof(int16_t));
+                s_utt_write += (uint32_t)to_copy;
+            }
+
+            if (res->vad_state == VAD_SPEECH) {
+                s_utt_silence_frames = 0;
+            } else {
+                s_utt_silence_frames += (uint32_t)n;
+            }
+
+            bool hit_max     = s_utt_write >= UTT_MAX_FRAMES;
+            bool hit_silence = s_utt_silence_frames >= silence_target &&
+                               s_utt_write > (uint32_t)MIC_SAMPLE_RATE / 2; /* need >=500 ms audio */
+
+            if (hit_max || hit_silence) {
+                ESP_LOGI(TAG,
+                    "utterance capture: end (%s), %u frames (%.1f s)",
+                    hit_max ? "max" : "silence",
+                    (unsigned)s_utt_write,
+                    s_utt_write / (float)MIC_SAMPLE_RATE);
+                /* post_task owns s_utt_buf until it flips state back to IDLE.
+                   While in POSTING we neither accept new wakes nor write to
+                   the buffer. */
+                s_utt_state = UTT_POSTING;
+                xTaskCreate(&post_task, "whisper_post", 6 * 1024,
+                            (void *)(uintptr_t)s_utt_write, 4, NULL);
+            }
         }
 
         if ((tick++ % 50) == 0) {   /* AFE fetches ~every 32 ms → log ~1.5 s */
