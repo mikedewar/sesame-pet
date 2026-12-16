@@ -19,8 +19,7 @@ See [`docs/wiring.md`](docs/wiring.md) for the full power + signal topology.
 ```
 firmware/   ESP-IDF v5.5 project — the firmware that runs on the board
 tools/      Pi-side helpers (flash wrapper, stream receiver, test scripts)
-docs/       Wiring, pinout, protocol notes
-hardware/   Printed-part drawings (PDF)
+docs/       Wiring, pinout, protocol notes; hardware/drawings/ has the printed-part drawings (PDF)
 ```
 
 ## Build & flash
