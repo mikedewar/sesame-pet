@@ -4,6 +4,22 @@ firmware/managed_components/
 firmware/dependencies.lock
 firmware/sdkconfig
 firmware/sdkconfig.old
+firmware/sdkconfig.bak.*
+firmware/sdkconfig.pre-*
+
+# Local Kconfig override with Wi-Fi creds — never committed.
+# Copy sdkconfig.override.example to sdkconfig.override and fill in.
+firmware/sdkconfig.override
+firmware/sdkconfig.override.*backup*
+
+# Frontend build artefacts (if frontend/ is added later)
+frontend/node_modules/
+frontend/dist/
+frontend/gzipped/
+
+# clangd
+.clangd
+.cache/
 
 # Flashing artifacts
 *.bin
