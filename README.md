@@ -1,5 +1,7 @@
 # sesame-pet
 
+![sesame-pet, rendered in SolidCraft](docs/images/sesame-pet-hero.png)
+
 Dedicated firmware for the **Sesame robot pet** — a Waveshare ESP32-S3-CAM-OV5640 that gives the [Sesame robot](https://github.com/dorianborian/sesame-robot) eyes, ears, and (eventually) a voice.
 
 Replaces the original ESP32-S2 Mini servo controller with a single more capable board that handles camera, mic, servo bus (via PCA9685), and sonar on one ESP32-S3.
