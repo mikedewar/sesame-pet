@@ -1,10 +1,16 @@
 cmake_minimum_required(VERSION 3.5)
 
-# sdkconfig.override is NOT checked in (contains the Wi-Fi PSK — see
-# sdkconfig.override.example). Fed into Kconfig last so its values win over
-# sdkconfig.defaults. If it doesn't exist yet, the build will fail with a
-# clear "WIFI_SSID is empty" style error; copy the example and fill in creds.
-set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.override")
+# Default overlay chain. `sdkconfig.override` carries the Wi-Fi PSK and is
+# .gitignored. For non-Wi-Fi experiments (e.g. the mic sanity firmware) the
+# builder can set SDKCONFIG_DEFAULTS on the command line to swap in a
+# different overlay — see sdkconfig.mic_test.
+if(NOT DEFINED SDKCONFIG_DEFAULTS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sdkconfig.override")
+        set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.override")
+    else()
+        set(SDKCONFIG_DEFAULTS "sdkconfig.defaults")
+    endif()
+endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(sesame-pet)

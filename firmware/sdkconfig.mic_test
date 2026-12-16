@@ -1,0 +1,33 @@
+# Overlay for the mic-sanity firmware (see CONFIG_SESAME_MIC_TEST in main/Kconfig.projbuild).
+# Build with:
+#   idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.mic_test" fullclean build flash monitor
+# This mode skips Wi-Fi and the camera; levels print over USB-serial-JTAG.
+#
+# To go back to the camera firmware, just drop sdkconfig.mic_test from the line above
+# (or delete the sesame-pet/firmware/sdkconfig and rebuild with sdkconfig.override).
+
+CONFIG_SESAME_MIC_TEST=y
+CONFIG_SESAME_MIC_INPUT_GAIN_DB=30
+
+# 16MB flash (board has 16MB).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# 8MB Octal PSRAM at 80MHz. Audio buffers don't need it, but the board has it;
+# keeping PSRAM on matches the camera build and avoids re-detection surprises.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# Native USB-serial-JTAG console (no external USB-UART needed).
+CONFIG_ESP_CONSOLE_UART_DEFAULT=n
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# 240 MHz CPU, QIO flash at 80MHz, -O2.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHMODE="qio"
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

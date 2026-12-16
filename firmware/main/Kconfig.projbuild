@@ -1,5 +1,28 @@
+menu "Sesame-pet configuration"
+
+    config SESAME_MIC_TEST
+        bool "Mic-sanity mode (skip Wi-Fi & camera, log mic levels to USB-serial)"
+        default n
+        help
+            Temporary mode: don't bring up Wi-Fi or the camera; instead open the
+            ES8311 microphone at 16 kHz / 2 channels / 32-bit and log per-channel
+            peak + RMS + dBFS once every 500 ms over the native USB-serial-JTAG
+            console. Point `idf.py monitor` at the board and clap near the mics
+            to verify the audio path.
+
+    config SESAME_MIC_INPUT_GAIN_DB
+        int "Mic input gain (dB) in mic-sanity mode"
+        depends on SESAME_MIC_TEST
+        default 30
+        range 0 42
+        help
+            ES8311 PGA gain. 42 dB is the vendor esp-sr default; 30 dB is a
+            safer starting point that avoids clipping on close speech.
+
+endmenu
+
 menu "Example Configuration"
-    
+
     config EXAMPLE_CAMERA_VIDEO_BUFFER_NUMBER
         int "Camera video buffer number"
         default 2
