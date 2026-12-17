@@ -36,6 +36,7 @@
 #include "esp_wn_models.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
+#include "esp_afe_doa.h"
 #include "model_path.h"
 #include "esp_process_sdkconfig.h"
 #include "esp_task_wdt.h"
@@ -82,6 +83,42 @@ static int16_t  *mic_ring = NULL;      /* MIC_RING_FRAMES int16 samples */
 static uint32_t  mic_ring_write = 0;   /* next write index (mod MIC_RING_FRAMES) */
 static uint64_t  mic_ring_total = 0;   /* total frames ever written */
 
+/* Stereo 16-bit ring for DOA. Holds the most recent DOA_RING_FRAMES of
+   interleaved [L,R,L,R…] int16 samples (fed from feed_task before the RMNM
+   collapse).  SRP-PHAT needs a chunk of recent speech, not a continuous feed,
+   so detect_task reads DOA_WIN_FRAMES samples out on each wakeword hit.
+   Mics are 32 mm apart (Waveshare board dims); d_mics=0.032 m, horizontal L/R
+   axis.  Front/back ambiguity is unresolvable with 2 collinear mics. */
+#define DOA_WIN_FRAMES   1024                      /* esp_afe_doa frame size */
+#define DOA_RING_FRAMES  (MIC_SAMPLE_RATE)         /* 1 s stereo ≈ 64 KB */
+#define DOA_MIC_SPACING  0.032f                    /* metres */
+static int16_t  *doa_ring = NULL;                  /* interleaved L,R */
+static uint32_t  doa_ring_write = 0;               /* stereo-frame index, mod DOA_RING_FRAMES */
+static int16_t  *doa_scratch = NULL;               /* DOA_WIN_FRAMES * 2 int16 */
+static afe_doa_handle_t *s_doa = NULL;
+static volatile float s_last_doa_deg = -1.0f;      /* most recent angle; -1 = never */
+
+/* Snapshot the most recent DOA_WIN_FRAMES stereo frames into doa_scratch,
+   oldest-first interleaved [L,R,…]. Must be called with mic_lock held so
+   doa_ring_write can't race us. */
+static void doa_snapshot_recent(void)
+{
+    if (!doa_ring || !doa_scratch) return;
+    uint32_t w     = doa_ring_write;                           /* exclusive end */
+    uint32_t start = (w + DOA_RING_FRAMES - DOA_WIN_FRAMES) % DOA_RING_FRAMES;
+    /* Possibly wraps once. */
+    uint32_t first = DOA_RING_FRAMES - start;
+    if (first >= DOA_WIN_FRAMES) {
+        memcpy(doa_scratch, &doa_ring[start * 2],
+               DOA_WIN_FRAMES * 2 * sizeof(int16_t));
+    } else {
+        memcpy(doa_scratch, &doa_ring[start * 2],
+               first * 2 * sizeof(int16_t));
+        memcpy(&doa_scratch[first * 2], &doa_ring[0],
+               (DOA_WIN_FRAMES - first) * 2 * sizeof(int16_t));
+    }
+}
+
 /* ES8311 I2S feeds 2 real mics + 2 null channels at 32-bit / 2ch / 16 kHz.
    AFE wants a "reference-mic-null-mic" (RMNM) input, which the feed task
    rearranges in-place: [R M N M] from [M M]. */
@@ -110,11 +147,14 @@ static esp_err_t codec_open(void)
         .channel         = MIC_CHANNELS,
         .sample_rate     = MIC_SAMPLE_RATE,
     };
+    /* esp-sr reference designs use the ES8311's full 42 dB PGA for wake-word;
+       30 dB left peaks ~-37 dBFS and WakeNet didn't fire reliably.
+       Kconfig override still wins in mic-sanity mode. */
     int gain_db =
 #ifdef CONFIG_SESAME_MIC_INPUT_GAIN_DB
         CONFIG_SESAME_MIC_INPUT_GAIN_DB;
 #else
-        30;
+        42;
 #endif
     esp_err_t err = esp_codec_dev_set_in_gain(s_rec, (float)gain_db);
     if (err != ESP_OK) {
@@ -169,7 +209,8 @@ static void feed_task(void *arg)
 
         /* Convert 32-bit stereo → 16-bit RMNM.
            Codec puts 24 effective bits in the high slot, so >>16 shifts to
-           ~int16.  R is zero (no echo-cancel reference); N is zero. */
+           ~int16.  R is zero (no echo-cancel reference); N is zero.
+           We also keep a raw L/R copy going into doa_ring for post-wake DOA. */
         for (int i = 0; i < audio_chunksize; i++) {
             int16_t L = (int16_t)(dma_buf[i * 2 + 0] >> 16);
             int16_t R = (int16_t)(dma_buf[i * 2 + 1] >> 16);
@@ -178,6 +219,17 @@ static void feed_task(void *arg)
             i2s_buf[i * 4 + 2] = 0;    /* Null */
             i2s_buf[i * 4 + 3] = R;    /* Mic 2 */
         }
+
+        if (doa_ring) {
+            uint32_t w = doa_ring_write;
+            for (int i = 0; i < audio_chunksize; i++) {
+                doa_ring[w * 2 + 0] = (int16_t)(dma_buf[i * 2 + 0] >> 16);
+                doa_ring[w * 2 + 1] = (int16_t)(dma_buf[i * 2 + 1] >> 16);
+                w = (w + 1) % DOA_RING_FRAMES;
+            }
+            doa_ring_write = w;
+        }
+
         s_afe_handle->feed(afe_data, i2s_buf);
         esp_task_wdt_reset();
     }
@@ -378,6 +430,21 @@ static void detect_task(void *arg)
         if (res->wakeup_state == WAKENET_DETECTED) {
             s_wakeword_hit++;
             ESP_LOGI(TAG, "wakeword detected (#%d)", s_wakeword_hit);
+
+            if (s_doa && doa_ring && doa_scratch) {
+                if (xSemaphoreTake(mic_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    doa_snapshot_recent();
+                    xSemaphoreGive(mic_lock);
+                    int64_t t0 = esp_timer_get_time();
+                    float deg = afe_doa_process(s_doa, doa_scratch);
+                    int64_t ms = (esp_timer_get_time() - t0) / 1000;
+                    s_last_doa_deg = deg;
+                    /* 0° = MIC1 (left) endfire, 180° = MIC2 (right) endfire,
+                       90° = broadside (front/back, unresolvable). */
+                    ESP_LOGI(TAG, "doa: %.1f° (%lld ms)", deg, (long long)ms);
+                }
+            }
+
             if (s_utt_buf && s_utt_state == UTT_IDLE) {
                 s_utt_write = 0;
                 s_utt_silence_frames = 0;
@@ -452,6 +519,18 @@ static esp_err_t start_mic(void)
                  (unsigned)MIC_RING_FRAMES, MIC_RING_SECS);
     }
 
+    doa_ring = heap_caps_malloc(DOA_RING_FRAMES * 2 * sizeof(int16_t),
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    doa_scratch = heap_caps_malloc(DOA_WIN_FRAMES * 2 * sizeof(int16_t),
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!doa_ring || !doa_scratch) {
+        ESP_LOGW(TAG, "doa buffers alloc failed; DOA disabled");
+    } else {
+        memset(doa_ring, 0, DOA_RING_FRAMES * 2 * sizeof(int16_t));
+        ESP_LOGI(TAG, "doa_ring: %u stereo frames (%d s) in PSRAM",
+                 (unsigned)DOA_RING_FRAMES, DOA_RING_FRAMES / MIC_SAMPLE_RATE);
+    }
+
     esp_err_t err = codec_open();
     if (err != ESP_OK) return err;
 
@@ -487,6 +566,26 @@ static esp_err_t start_mic(void)
     if (ok != pdPASS) return ESP_FAIL;
 
     return ESP_OK;
+}
+
+/* DOA (SRP-PHAT) on the raw 2-ch mic buffer. Separate from start_mic because
+   afe_doa_create grabs a chunk of internal DMA-capable heap that the legacy
+   esp32-camera driver needs for its DMA descriptor rings. Call this AFTER
+   esp_camera_init so the camera gets first pick. */
+static void start_doa(void)
+{
+    if (!doa_ring || !doa_scratch) {
+        ESP_LOGW(TAG, "doa: buffers unavailable, skipping init");
+        return;
+    }
+    s_doa = afe_doa_create("MM", MIC_SAMPLE_RATE, 20.0f,
+                           DOA_MIC_SPACING, DOA_WIN_FRAMES);
+    if (!s_doa) {
+        ESP_LOGW(TAG, "afe_doa_create failed; DOA disabled");
+    } else {
+        ESP_LOGI(TAG, "doa: SRP-PHAT ready (d=%.1f mm, %d-sample win)",
+                 DOA_MIC_SPACING * 1000.0f, DOA_WIN_FRAMES);
+    }
 }
 
 #if !CONFIG_SESAME_MIC_TEST
@@ -877,6 +976,7 @@ void app_main(void)
 #if defined(CONFIG_CAMERA_AF_SUPPORT) && CONFIG_CAMERA_AF_SUPPORT
     (void)init_autofocus();
 #endif
+    start_doa();
     start_http_servers();
     ESP_LOGI(TAG, "ready — camera :81/stream, mic :80/mic");
 }
@@ -892,6 +992,7 @@ void app_main(void)
         ESP_LOGE(TAG, "mic start failed, halting");
         return;
     }
+    start_doa();
     ESP_LOGI(TAG, "mic-sanity ready; clap near the board to see the levels move");
 }
 #endif /* CONFIG_SESAME_MIC_TEST */
