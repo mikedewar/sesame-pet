@@ -14,6 +14,8 @@
  */
 #include <string.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <sys/param.h>
 
 #include "esp_log.h"
@@ -767,6 +769,155 @@ static esp_err_t index_handler(httpd_req_t *req)
     return httpd_resp_send(req, page, strlen(page));
 }
 
+/* ============================================================ */
+/*  Log capture + browser view                                  */
+/* ============================================================ */
+/* Byte ring buffer that mirrors everything ESP_LOGx writes. GET /logs is a
+   tiny HTML viewer; GET /log/stream is a chunked plain-text tail that the
+   viewer polls, so you can watch wake-word / DOA events from a browser.
+   The hook runs on the caller's task (any task); we take a spinlock while
+   writing and do NOT call ESP_LOGx from inside it (that would recurse). */
+#define LOG_RING_BYTES 16384
+static char       s_log_ring[LOG_RING_BYTES];
+static volatile uint32_t s_log_write = 0;
+static volatile uint64_t s_log_total = 0;        /* total bytes ever written */
+static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
+static vprintf_like_t s_log_prev_vprintf = NULL;
+
+static int log_tap_vprintf(const char *fmt, va_list args)
+{
+    char line[256];
+    int n = vsnprintf(line, sizeof(line), fmt, args);
+    if (n > 0) {
+        int m = n < (int)sizeof(line) ? n : (int)sizeof(line) - 1;
+        taskENTER_CRITICAL(&s_log_mux);
+        uint32_t w = s_log_write;
+        for (int i = 0; i < m; i++) {
+            s_log_ring[w] = line[i];
+            w = (w + 1) % LOG_RING_BYTES;
+        }
+        s_log_write = w;
+        s_log_total += (uint64_t)m;
+        taskEXIT_CRITICAL(&s_log_mux);
+    }
+    /* Forward to the original vprintf so USB-serial-JTAG still carries logs. */
+    if (s_log_prev_vprintf) {
+        return s_log_prev_vprintf(fmt, args);
+    }
+    return n;
+}
+
+static void log_tap_install(void)
+{
+    s_log_prev_vprintf = esp_log_set_vprintf(&log_tap_vprintf);
+}
+
+/* Copy bytes [from_total, to_total) out of the ring into `out`. Returns bytes
+   copied (may be less if the window has already slid past `from_total`). */
+static size_t log_read_range(uint64_t from_total, uint64_t to_total,
+                             char *out, size_t out_cap)
+{
+    taskENTER_CRITICAL(&s_log_mux);
+    uint64_t total = s_log_total;
+    uint32_t w     = s_log_write;
+    taskEXIT_CRITICAL(&s_log_mux);
+
+    uint64_t ring_start = total > LOG_RING_BYTES ? total - LOG_RING_BYTES : 0;
+    if (to_total > total)     to_total = total;
+    if (from_total < ring_start) from_total = ring_start;
+    if (from_total >= to_total) return 0;
+
+    uint64_t want = to_total - from_total;
+    if (want > out_cap) want = out_cap;
+
+    /* Oldest-first byte in the ring corresponds to total index ring_start, at
+       physical index (w - LOG_RING_BYTES + LOG_RING_BYTES) % LOG_RING_BYTES
+       when the ring is full, i.e. position `w`. For partial fills, oldest is
+       at 0. */
+    uint64_t offset_in_ring = from_total - ring_start;
+    uint32_t start;
+    if (total > LOG_RING_BYTES) {
+        start = (uint32_t)((w + offset_in_ring) % LOG_RING_BYTES);
+    } else {
+        start = (uint32_t)offset_in_ring;
+    }
+
+    size_t copied = 0;
+    while (copied < want) {
+        size_t chunk = want - copied;
+        if (start + chunk > LOG_RING_BYTES) chunk = LOG_RING_BYTES - start;
+        memcpy(out + copied, &s_log_ring[start], chunk);
+        copied += chunk;
+        start = (start + chunk) % LOG_RING_BYTES;
+    }
+    return copied;
+}
+
+static esp_err_t logs_page_handler(httpd_req_t *req)
+{
+    static const char page[] =
+        "<!doctype html><html><head><meta charset=utf-8>"
+        "<title>sesame logs</title>"
+        "<style>body{background:#111;color:#cfc;font-family:ui-monospace,Menlo,monospace;"
+        "margin:0;padding:8px;font-size:12px;line-height:1.3;white-space:pre-wrap;}"
+        "#bar{position:sticky;top:0;background:#111;padding:4px 0;border-bottom:1px solid #333;}"
+        "button{background:#222;color:#cfc;border:1px solid #555;padding:2px 8px;margin-right:6px;}"
+        "</style></head><body>"
+        "<div id=bar><button onclick=\"paused=!paused;this.textContent=paused?'resume':'pause'\">pause</button>"
+        "<button onclick=\"document.getElementById('o').textContent=''\">clear</button>"
+        "<span id=st>connecting...</span></div>"
+        "<div id=o></div>"
+        "<script>"
+        "let cursor=0,paused=false,o=document.getElementById('o'),st=document.getElementById('st');"
+        "async function poll(){try{"
+        " const r=await fetch('/log/stream?from='+cursor);"
+        " const t=await r.text();"
+        " const nc=r.headers.get('x-log-cursor');"
+        " if(nc)cursor=parseInt(nc);"
+        " if(t&&!paused){o.textContent+=t;"
+        "  if(o.textContent.length>200000)o.textContent=o.textContent.slice(-150000);"
+        "  window.scrollTo(0,document.body.scrollHeight);}"
+        " st.textContent='cursor='+cursor;"
+        "}catch(e){st.textContent='err: '+e;}"
+        " setTimeout(poll,1000);}"
+        "poll();"
+        "</script></body></html>";
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t log_stream_handler(httpd_req_t *req)
+{
+    /* Parse ?from=NNN, or default to "last 8 KB". */
+    char q[32] = {0};
+    uint64_t from = 0;
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0 && qlen < sizeof(q)) {
+        httpd_req_get_url_query_str(req, q, sizeof(q));
+        char v[24] = {0};
+        if (httpd_query_key_value(q, "from", v, sizeof(v)) == ESP_OK) {
+            from = strtoull(v, NULL, 10);
+        }
+    }
+
+    taskENTER_CRITICAL(&s_log_mux);
+    uint64_t total = s_log_total;
+    taskEXIT_CRITICAL(&s_log_mux);
+    if (from == 0) {
+        from = total > 8192 ? total - 8192 : 0;
+    }
+
+    static char buf[4096];
+    size_t n = log_read_range(from, total, buf, sizeof(buf));
+
+    char cursor_hdr[24];
+    snprintf(cursor_hdr, sizeof(cursor_hdr), "%llu", (unsigned long long)(from + n));
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "X-Log-Cursor", cursor_hdr);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, buf, n);
+}
+
 static esp_err_t mic_handler(httpd_req_t *req)
 {
     mic_levels_t snap;
@@ -907,7 +1058,7 @@ static void start_http_servers(void)
 
     /* Index + capture + AF + mic + wav on port 80. */
     httpd_config_t main_cfg = HTTPD_DEFAULT_CONFIG();
-    main_cfg.max_uri_handlers = 10;
+    main_cfg.max_uri_handlers = 12;
     httpd_handle_t main_httpd = NULL;
     if (httpd_start(&main_httpd, &main_cfg) == ESP_OK) {
         httpd_uri_t idx = {
@@ -930,11 +1081,21 @@ static void start_http_servers(void)
             .uri = "/wav", .method = HTTP_GET,
             .handler = wav_handler, .user_ctx = NULL,
         };
+        httpd_uri_t logs = {
+            .uri = "/logs", .method = HTTP_GET,
+            .handler = logs_page_handler, .user_ctx = NULL,
+        };
+        httpd_uri_t logstream = {
+            .uri = "/log/stream", .method = HTTP_GET,
+            .handler = log_stream_handler, .user_ctx = NULL,
+        };
         httpd_register_uri_handler(main_httpd, &idx);
         httpd_register_uri_handler(main_httpd, &cap);
         httpd_register_uri_handler(main_httpd, &capb);
         httpd_register_uri_handler(main_httpd, &mic);
         httpd_register_uri_handler(main_httpd, &wav);
+        httpd_register_uri_handler(main_httpd, &logs);
+        httpd_register_uri_handler(main_httpd, &logstream);
 #if defined(CONFIG_CAMERA_AF_SUPPORT) && CONFIG_CAMERA_AF_SUPPORT
         httpd_uri_t af_t = {
             .uri = "/af", .method = HTTP_GET,
@@ -955,6 +1116,7 @@ static void start_http_servers(void)
 
 void app_main(void)
 {
+    log_tap_install();
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -986,6 +1148,7 @@ void app_main(void)
 /* Mic-only mode: no Wi-Fi, no camera. Levels printed over USB-serial-JTAG. */
 void app_main(void)
 {
+    log_tap_install();
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_LOGI(TAG, "SESAME mic-sanity mode (no Wi-Fi, no camera)");
     if (start_mic() != ESP_OK) {
