@@ -1,4 +1,4 @@
-# ESP-IDF build output
+# ESP-IDF build output (firmware + per-test isolation projects)
 firmware/build/
 firmware/managed_components/
 firmware/dependencies.lock
@@ -6,6 +6,14 @@ firmware/sdkconfig
 firmware/sdkconfig.old
 firmware/sdkconfig.bak.*
 firmware/sdkconfig.pre-*
+isolation/*/build/
+isolation/*/managed_components/
+isolation/*/dependencies.lock
+isolation/*/sdkconfig
+isolation/*/sdkconfig.old
+isolation/*/sdkconfig.bak.*
+isolation/*/sdkconfig.pre-*
+isolation/logs/
 
 # Local Kconfig override with Wi-Fi creds — never committed.
 # Copy sdkconfig.override.example to sdkconfig.override and fill in.
@@ -41,3 +49,5 @@ venv/
 # Local notes / scratch
 scratch/
 *.local
+.venv/
+test-results/
