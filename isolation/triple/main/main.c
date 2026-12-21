@@ -131,6 +131,8 @@ static void speaker_task(void *arg)
     for (int b = 0; b < BEEPS; b++) {
         atomic_store(&s_play, 1);
         if (s_ioe) esp_io_expander_set_level(s_ioe, IO_EXPANDER_PIN_NUM_4, 1);
+        /* NS4150B needs ~20ms after enable before it drives output. */
+        vTaskDelay(pdMS_TO_TICKS(30));
         ESP_LOGI(TAG, "BEEP beep=%d start_us=%lld", b, esp_timer_get_time());
         write_sine(BEEP_MS);
         ESP_LOGI(TAG, "BEEP beep=%d end_us=%lld",   b, esp_timer_get_time());
@@ -138,6 +140,9 @@ static void speaker_task(void *arg)
          * the transition still carries beep samples, so tag it honestly. */
         vTaskDelay(pdMS_TO_TICKS(200));
         atomic_store(&s_play, 0);
+        /* Let the amp drain before we cut it — otherwise the tail of the
+         * last beep is lost and we get a click as the stage powers down. */
+        vTaskDelay(pdMS_TO_TICKS(50));
         if (s_ioe) esp_io_expander_set_level(s_ioe, IO_EXPANDER_PIN_NUM_4, 0);
         if (b + 1 < BEEPS) vTaskDelay(pdMS_TO_TICKS(GAP_MS));
     }
@@ -189,7 +194,10 @@ void app_main(void)
     camera_config_t cfg = {
         .pin_pwdn = -1, .pin_reset = -1,
         .pin_xclk = CAM_PIN_XCLK,
-        .pin_sccb_sda = CAM_PIN_SIOD, .pin_sccb_scl = CAM_PIN_SIOC,
+        /* SCCB pins MUST be -1 on this shared-I2C board; see
+         * memory/esp32-camera-sccb-pins-trap.md. */
+        .pin_sccb_sda = -1, .pin_sccb_scl = -1,
+        .sccb_i2c_port = BSP_I2C_NUM,
         .pin_d7 = CAM_PIN_D7, .pin_d6 = CAM_PIN_D6,
         .pin_d5 = CAM_PIN_D5, .pin_d4 = CAM_PIN_D4,
         .pin_d3 = CAM_PIN_D3, .pin_d2 = CAM_PIN_D2,
