@@ -1,0 +1,5 @@
+dependencies:
+  idf: '>=5.3'
+  waveshare/custom_io_expander_ch32v003: ^1.0.1
+  waveshare/esp32_s3_cam_ovxxxx: ^1.0.0
+  espressif/esp-sr: ^2.1.5
