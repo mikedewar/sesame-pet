@@ -181,6 +181,48 @@ MJPEG lives on port 81 of the camera itself; we proxy it onto the Pi for Tailsca
 
 `:81/stream` can hang indefinitely after a dropped client — the httpd worker gets stuck on `httpd_resp_send_chunk` to a dead socket and never releases the framebuffer. Direct `/capture` still works. Recovery today is a USB power-cycle. Worth adding a keepalive/watchdog if it recurs.
 
+## Battery telemetry
+
+VBAT is **not** on an ESP32 ADC. It is read via the CH32V003 I/O expander's ADC at **register `0x06`**, exposed through the BSP as `bsp_get_io_expander_adc()` (returns 0-1023, 10-bit).
+
+**Calibration (two-point, 2026-12-22):**
+
+| Condition | Meter | raw |
+|---|---|---|
+| 1S LiPo, no USB-C, resting | 3.40 V | 396 |
+| 1S LiPo + USB-C, charging | 4.08 V | 422 |
+
+- **Slope:** `(4080 − 3400) / (422 − 396) = 26.15 mV per count`
+- **Intercept:** `−6961 mV`
+- **Formula:** `vbat_mv = 26.15 * raw − 6961`  (equivalently `(680 * raw − 181000) / 26` for integer firmware)
+
+The slope implies an on-board divider of roughly **1:8** into the CH32V003's ADC. Full-scale (raw=1023) ≈ 19.8 V, which gives Waveshare headroom to also sample VIN. Needs confirming with a top-of-charge anchor at ~4.2 V and a deep-discharge anchor; linearity below 3.3 V is not yet verified.
+
+### Operating thresholds (1S LiPo, 3.7 V nominal)
+
+"3.7 V" is the chemistry's **nominal average**, not its minimum. The real envelope for a single LiPo cell:
+
+- **4.20 V** — fully charged (ETA6098 CC/CV termination)
+- **3.85 V** — ~50% SoC
+- **3.30 V** — ~5% SoC, time to stop drawing
+- **3.00 V** — damage threshold; repeated excursions permanently lose capacity
+- **2.50 V** — bricked
+
+**Firmware policy:**
+
+| raw | vbat (mV) | action |
+|---|---|---|
+| ≥ 425 | ≥ 4150 | **full** — stop charging indicator logic can clear |
+| 395 – 425 | 3350 – 4150 | normal operating range |
+| < 395 | < 3350 | **warn** — surface low-battery to user, prepare to shut down |
+| < 383 | < 3050 | **force graceful shutdown** — save state, stop radios, deep sleep |
+
+Below 3.0 V the ETA6098's own over-discharge protection is the last-resort safety net (cut-off ~2.7–2.8 V). Firmware must **never rely on it** — tripping the chip-level protection is ungraceful and shortens cell life.
+
+### Charging indicator (CHG LED)
+
+Driven by the ETA6098 `STAT` pin, **hardware-only**. ON while charging, OFF when complete or when USB-C is absent. The ESP32 cannot drive it; the ESP32 can only *infer* charging state by watching `raw` climb while USB-C is present.
+
 ## References
 
 - [sesame-robot-bom](https://github.com/mikedewar/sesame-pet) (internal memory)
