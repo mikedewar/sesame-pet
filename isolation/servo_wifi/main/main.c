@@ -49,10 +49,39 @@
 
 #include "protocol_examples_common.h"
 #include "bsp/esp-bsp.h"
+#include "esp_io_expander.h"
 
 #include "sequences.h"
 
 static const char *TAG = "servo_wifi";
+
+/* USER LED (red) lives on CH32V003 IO expander pin P6 — see BSP header
+ * esp32_s3_cam_ovxxxx.h where BSP_LED_RED = IO_EXPANDER_PIN_NUM_6. The
+ * blink task gives an off-tether "firmware is alive" signal once USB
+ * is unplugged. */
+#define USER_LED_PIN IO_EXPANDER_PIN_NUM_6
+
+static void user_led_task(void *arg)
+{
+    esp_io_expander_handle_t ioe = bsp_get_io_expander_handle();
+    if (!ioe) {
+        ESP_LOGW(TAG, "io expander handle null; user LED disabled");
+        vTaskDelete(NULL);
+        return;
+    }
+    esp_err_t err = esp_io_expander_set_dir(ioe, USER_LED_PIN, IO_EXPANDER_OUTPUT);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "set_dir P6 failed: %s", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+    int level = 0;
+    while (1) {
+        esp_io_expander_set_level(ioe, USER_LED_PIN, level);
+        level = !level;
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
 
 /* ================= PCA9685 =============================================== */
 
@@ -328,6 +357,9 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     ESP_ERROR_CHECK(bsp_i2c_init());
+    ESP_ERROR_CHECK(bsp_io_expander_init());
+
+    xTaskCreate(user_led_task, "user_led", 2048, NULL, 2, NULL);
 
     s_pca_mutex = xSemaphoreCreateMutex();
     s_motion_wake = xSemaphoreCreateBinary();
