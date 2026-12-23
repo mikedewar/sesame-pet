@@ -5,6 +5,9 @@
  *   - wait a safety beat so the user can kill power if a leg lurches
  *   - then move each servo one by one: beep → gentle sweep around centre → return
  *   - beep tone rises from low (channel 0, L1) to high (channel 7, R4)
+ *   - when testing a SHOULDER, first lift that leg's foot off the surface by
+ *     bending its own knee, so the shoulder isn't dragging the foot across the
+ *     table. Return the knee to centre afterwards.
  *
  * Channel map (docs/wiring.md § Servo channels):
  *   0 L1 front-left shoulder
@@ -18,7 +21,13 @@
  *
  * Sweep is intentionally conservative: centre ±30 ticks (≈ ±0.15 ms, ≈ ±14°).
  * Existing sesame firmware uses 150–600 ticks full range; we stay well inside.
+ *
+ * KNEE_LIFT_SIGN assumes +ticks curls the knee to lift the foot. If your
+ * mechanical build is the other way round (the first shoulder test drives
+ * the foot INTO the table instead of away from it), flip this to -1.
  */
+#define KNEE_LIFT_SIGN      (+1)
+#define KNEE_LIFT_TICKS     80     /* bigger than SERVO_SWEEP_TICKS: real lift, not a wiggle */
 
 #include <math.h>
 #include <stdlib.h>
@@ -58,6 +67,21 @@ static const char *s_servo_label[NUM_SERVOS] = {
     "ch5 L4 back-left knee",
     "ch6 R2 back-right shoulder",
     "ch7 R4 back-right knee",
+};
+
+/* Per channel: which channel is the matching knee that lifts this leg's foot
+ * off the ground before the shoulder sweeps? -1 = this channel is itself a
+ * knee, no lift needed. Pairings come straight from the channel map above:
+ * leg 0 = ch0+ch1, leg 1 = ch2+ch3, leg 2 = ch4+ch5, leg 3 = ch6+ch7. */
+static const int s_partner_knee[NUM_SERVOS] = {
+    1,   /* ch0 shoulder → ch1 knee */
+    -1,  /* ch1 is a knee */
+    3,   /* ch2 shoulder → ch3 knee */
+    -1,  /* ch3 is a knee */
+    5,   /* ch4 shoulder → ch5 knee */
+    -1,  /* ch5 is a knee */
+    7,   /* ch6 shoulder → ch7 knee */
+    -1,  /* ch7 is a knee */
 };
 
 static i2c_master_dev_handle_t s_pca;
@@ -220,12 +244,29 @@ void app_main(void)
     beep(660, 120); vTaskDelay(pdMS_TO_TICKS(880));
     beep(440, 120); vTaskDelay(pdMS_TO_TICKS(880));
 
-    /* One beep per servo, then gentle sweep. Tone rises channel 0 → 7. */
+    /* One beep per servo, then gentle sweep. Tone rises channel 0 → 7.
+     * For shoulders, lift that leg's foot first by bending its partner knee. */
     for (int ch = 0; ch < NUM_SERVOS; ch++) {
         ESP_LOGI(TAG, "testing %s (beep %d Hz)", s_servo_label[ch], s_beep_hz[ch]);
         beep(s_beep_hz[ch], BEEP_MS);
         vTaskDelay(pdMS_TO_TICKS(250));
+
+        int knee = s_partner_knee[ch];
+        if (knee >= 0) {
+            uint16_t lifted = SERVO_CENTRE_TICKS + KNEE_LIFT_SIGN * KNEE_LIFT_TICKS;
+            ESP_LOGI(TAG, "  lifting foot: ch%d knee → %u ticks", knee, lifted);
+            servo_write_ticks(knee, lifted);
+            vTaskDelay(pdMS_TO_TICKS(500));   /* let the knee reach position */
+        }
+
         sweep_servo(ch);
+
+        if (knee >= 0) {
+            ESP_LOGI(TAG, "  lowering foot: ch%d knee → centre", knee);
+            servo_write_ticks(knee, SERVO_CENTRE_TICKS);
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+
         vTaskDelay(pdMS_TO_TICKS(400));
     }
 
