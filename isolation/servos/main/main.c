@@ -4,19 +4,21 @@
  *   - zero every servo to REST (all 90°) first
  *   - wait a safety beat so the user can kill power if a leg lurches
  *   - then move each servo one by one: beep → gentle sweep around centre → return
- *   - beep tone rises from low (channel 0, L1) to high (channel 7, R4)
+ *   - beep tone rises from low (first servo tested, L1) to high (last, R4)
  *   - when testing a SHOULDER, first lift that leg's foot off the surface by
  *     bending its own knee the correct way for that leg. Lower the knee after.
  *
  * Channel map (docs/wiring.md § Servo channels):
- *   0 L1 front-left shoulder
- *   1 L3 front-left knee
- *   2 R1 front-right shoulder
- *   3 R3 front-right knee
- *   4 L2 back-left shoulder
- *   5 L4 back-left knee
- *   6 R2 back-right shoulder
- *   7 R4 back-right knee
+ *   15 L1 front-left shoulder
+ *   14 L3 front-left knee
+ *   13 R1 front-right shoulder
+ *   12 R3 front-right knee
+ *   11 L2 back-left shoulder
+ *   10 L4 back-left knee
+ *    9 R2 back-right shoulder
+ *    8 R4 back-right knee
+ * Servos are plugged in from the far end of the PCA9685, counting down.
+ * Channels 0–7 are free.
  *
  * Geometry lifted from the original Sesame firmware
  * (https://github.com/dorianborian/sesame-robot/blob/main/firmware/):
@@ -75,43 +77,60 @@ static const char *TAG = "iso_servos";
 #define KNEE_LIFT_DEG       40
 
 #define NUM_SERVOS          8
+#define NUM_PCA_CHANNELS    16
+
+/* Physical PCA9685 channel per servo, in the order we want to test them
+ * (shoulder-then-knee per leg). Servos are plugged in from the far end of
+ * the board, counting down: L1=15, L3=14, R1=13, R3=12, L2=11, L4=10, R2=9, R4=8. */
+static const uint8_t s_servo_ch[NUM_SERVOS] = {
+    15,  /* L1 front-left shoulder  */
+    14,  /* L3 front-left knee      */
+    13,  /* R1 front-right shoulder */
+    12,  /* R3 front-right knee     */
+    11,  /* L2 back-left shoulder   */
+    10,  /* L4 back-left knee       */
+     9,  /* R2 back-right shoulder  */
+     8,  /* R4 back-right knee      */
+};
 
 static const char *s_servo_label[NUM_SERVOS] = {
-    "ch0 L1 front-left shoulder",
-    "ch1 L3 front-left knee",
-    "ch2 R1 front-right shoulder",
-    "ch3 R3 front-right knee",
-    "ch4 L2 back-left shoulder",
-    "ch5 L4 back-left knee",
-    "ch6 R2 back-right shoulder",
-    "ch7 R4 back-right knee",
+    "ch15 L1 front-left shoulder",
+    "ch14 L3 front-left knee",
+    "ch13 R1 front-right shoulder",
+    "ch12 R3 front-right knee",
+    "ch11 L2 back-left shoulder",
+    "ch10 L4 back-left knee",
+    "ch9 R2 back-right shoulder",
+    "ch8 R4 back-right knee",
 };
 
-/* Per channel: which channel is this leg's knee (-1 if the channel IS a knee)? */
-static const int s_partner_knee[NUM_SERVOS] = {
-    1, -1,   /* FL: ch0 shoulder ↔ ch1 knee */
-    3, -1,   /* FR: ch2 shoulder ↔ ch3 knee */
-    5, -1,   /* BL: ch4 shoulder ↔ ch5 knee */
-    7, -1,   /* BR: ch6 shoulder ↔ ch7 knee */
+/* For each servo (by test-order index), the physical channel of its leg's
+ * knee partner (-1 if that servo IS a knee). */
+static const int s_partner_knee_ch[NUM_SERVOS] = {
+    14, -1,   /* FL: L1 shoulder ↔ L3 knee */
+    12, -1,   /* FR: R1 shoulder ↔ R3 knee */
+    10, -1,   /* BL: L2 shoulder ↔ L4 knee */
+     8, -1,   /* BR: R2 shoulder ↔ R4 knee */
 };
 
-/* For each knee channel, the angle that lifts its foot off the ground.
- * Derived from the original STAND pose (knees away from 90° in opposite
- * directions per side/front-back): L3/R4 stand at 0, so lift = toward 180;
- * R3/L4 stand at 180, so lift = toward 0. Non-knee entries are unused. */
-static const int s_knee_lift_deg[NUM_SERVOS] = {
-    -1,                          /* ch0 shoulder */
-    CENTRE_DEG + KNEE_LIFT_DEG,  /* ch1 L3: lift = 130° */
-    -1,                          /* ch2 shoulder */
-    CENTRE_DEG - KNEE_LIFT_DEG,  /* ch3 R3: lift = 50° */
-    -1,                          /* ch4 shoulder */
-    CENTRE_DEG - KNEE_LIFT_DEG,  /* ch5 L4: lift = 50° */
-    -1,                          /* ch6 shoulder */
-    CENTRE_DEG + KNEE_LIFT_DEG,  /* ch7 R4: lift = 130° */
-};
+/* For each physical PCA channel, the angle that lifts that knee's foot off
+ * the ground. Derived from the original STAND pose (knees away from 90° in
+ * opposite directions per side/front-back): L3/R4 stand at 0, so lift =
+ * toward 180; R3/L4 stand at 180, so lift = toward 0. Non-knee entries
+ * (and unused channels) are -1. */
+static int s_knee_lift_deg[NUM_PCA_CHANNELS];
+
+static void init_knee_lift_table(void)
+{
+    for (int i = 0; i < NUM_PCA_CHANNELS; i++) s_knee_lift_deg[i] = -1;
+    s_knee_lift_deg[14] = CENTRE_DEG + KNEE_LIFT_DEG;  /* L3: lift = 130° */
+    s_knee_lift_deg[12] = CENTRE_DEG - KNEE_LIFT_DEG;  /* R3: lift =  50° */
+    s_knee_lift_deg[10] = CENTRE_DEG - KNEE_LIFT_DEG;  /* L4: lift =  50° */
+    s_knee_lift_deg[ 8] = CENTRE_DEG + KNEE_LIFT_DEG;  /* R4: lift = 130° */
+}
 
 static i2c_master_dev_handle_t s_pca;
-static int s_position_deg[NUM_SERVOS];  /* last commanded angle per channel */
+static int s_position_deg[NUM_PCA_CHANNELS];  /* last commanded angle per channel */
 
 static uint16_t deg_to_ticks(int deg)
 {
@@ -126,6 +145,11 @@ static esp_err_t pca_write8(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { reg, val };
     return i2c_master_transmit(s_pca, buf, sizeof(buf), 1000);
+}
+
+static esp_err_t pca_read8(uint8_t reg, uint8_t *val)
+{
+    return i2c_master_transmit_receive(s_pca, &reg, 1, val, 1, 1000);
 }
 
 static esp_err_t pca_set_pwm(uint8_t ch, uint16_t on, uint16_t off)
@@ -168,7 +192,8 @@ static void servo_ease_to(uint8_t ch, int target_deg)
  * that all moves are eased). */
 static void servo_all_centre_initial(void)
 {
-    for (int ch = 0; ch < NUM_SERVOS; ch++) {
+    for (int i = 0; i < NUM_SERVOS; i++) {
+        uint8_t ch = s_servo_ch[i];
         s_position_deg[ch] = CENTRE_DEG;      /* seed easing model */
         servo_write_raw(ch, CENTRE_DEG);      /* single write to centre */
         vTaskDelay(pdMS_TO_TICKS(INTER_SERVO_STAG_MS));
@@ -190,8 +215,30 @@ static esp_err_t pca_init(void)
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &devcfg, &s_pca));
 
+    /* Probe: scan all 7-bit I2C addresses so we can see whether 0x40 ACKs,
+     * and surface any surprise device. Log the full list. */
+    ESP_LOGI(TAG, "I2C scan:");
+    bool found_pca = false;
+    for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+        if (i2c_master_probe(bus, addr, 50) == ESP_OK) {
+            ESP_LOGI(TAG, "  0x%02X ACK%s", addr, addr == PCA9685_ADDR ? " (PCA9685)" : "");
+            if (addr == PCA9685_ADDR) found_pca = true;
+        }
+    }
+    if (!found_pca) {
+        ESP_LOGE(TAG, "PCA9685 NOT found at 0x%02X — check wiring/power/address jumpers",
+                 PCA9685_ADDR);
+        return ESP_ERR_NOT_FOUND;
+    }
+
     /* Sleep the chip so we can set the prescaler. */
     ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, 0x10));
+
+    /* Read back MODE1 — if write didn't stick we're talking to the wrong thing. */
+    uint8_t mode1 = 0xFF;
+    esp_err_t rr = pca_read8(PCA9685_MODE1, &mode1);
+    ESP_LOGI(TAG, "MODE1 readback after sleep: 0x%02X (err=%d, expect 0x11: SLEEP+restart-latched)",
+             mode1, rr);
 
     /* prescale = round(25MHz / (4096 * freq)) - 1 */
     uint8_t prescale = (uint8_t)lroundf(25000000.0f / (4096.0f * (float)SERVO_FREQ_HZ)) - 1;
@@ -257,17 +304,18 @@ static void beep(int freq_hz, int ms)
 
 /* ---- Main -------------------------------------------------------------- */
 
-static void test_one_servo(int ch)
+static void test_one_servo(int i)
 {
-    ESP_LOGI(TAG, "testing %s (beep %d Hz)", s_servo_label[ch], s_beep_hz[ch]);
-    beep(s_beep_hz[ch], BEEP_MS);
+    uint8_t ch = s_servo_ch[i];
+    ESP_LOGI(TAG, "testing %s (beep %d Hz)", s_servo_label[i], s_beep_hz[i]);
+    beep(s_beep_hz[i], BEEP_MS);
     vTaskDelay(pdMS_TO_TICKS(250));
 
-    int knee = s_partner_knee[ch];
-    if (knee >= 0) {
-        int lift = s_knee_lift_deg[knee];
-        ESP_LOGI(TAG, "  lifting foot: ch%d knee → %d°", knee, lift);
-        servo_ease_to(knee, lift);
+    int knee_ch = s_partner_knee_ch[i];
+    if (knee_ch >= 0) {
+        int lift = s_knee_lift_deg[knee_ch];
+        ESP_LOGI(TAG, "  lifting foot: ch%d knee → %d°", knee_ch, lift);
+        servo_ease_to((uint8_t)knee_ch, lift);
         vTaskDelay(pdMS_TO_TICKS(300));
     }
 
@@ -278,9 +326,9 @@ static void test_one_servo(int ch)
     servo_ease_to(ch, CENTRE_DEG);
     vTaskDelay(pdMS_TO_TICKS(200));
 
-    if (knee >= 0) {
-        ESP_LOGI(TAG, "  lowering foot: ch%d knee → %d°", knee, CENTRE_DEG);
-        servo_ease_to(knee, CENTRE_DEG);
+    if (knee_ch >= 0) {
+        ESP_LOGI(TAG, "  lowering foot: ch%d knee → %d°", knee_ch, CENTRE_DEG);
+        servo_ease_to((uint8_t)knee_ch, CENTRE_DEG);
         vTaskDelay(pdMS_TO_TICKS(300));
     }
 }
@@ -308,6 +356,7 @@ void app_main(void)
 
     /* PCA9685 init + REST pose (all 90°). */
     ESP_ERROR_CHECK(pca_init());
+    init_knee_lift_table();
     ESP_LOGI(TAG, "REST pose: all servos → %d° (20ms stagger)", CENTRE_DEG);
     servo_all_centre_initial();
 
@@ -317,9 +366,10 @@ void app_main(void)
     beep(660, 120); vTaskDelay(pdMS_TO_TICKS(880));
     beep(440, 120); vTaskDelay(pdMS_TO_TICKS(880));
 
-    /* One servo at a time. Shoulders lift their own leg first. */
-    for (int ch = 0; ch < NUM_SERVOS; ch++) {
-        test_one_servo(ch);
+    /* One servo at a time, in test-order (L1, L3, R1, R3, L2, L4, R2, R4).
+     * Shoulders lift their own leg first. */
+    for (int i = 0; i < NUM_SERVOS; i++) {
+        test_one_servo(i);
         vTaskDelay(pdMS_TO_TICKS(400));
     }
 
