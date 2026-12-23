@@ -5,8 +5,8 @@
 #
 # Usage: ./run-all.sh [test ...]
 #   test ∈ {speaker, mic, camera, loopback, volsweep, mic_cam, spk_cam,
-#           triple, wake_triple, wake_doa}
-#   default: all of them, in order
+#           triple, wake_triple, wake_doa, sonar, servos}
+#   default: all except `servos` (which physically moves hardware — opt-in)
 #
 # Requires: IDF_PATH exported and idf.py on PATH (source your ESP-IDF
 # export.sh first), python3 w/ pyserial, device on $PORT
@@ -65,6 +65,7 @@ describe() {
         triple)      echo "mic + spk + cam concurrent: 3 scheduled beeps during cam run" ;;
         wake_triple) echo "mic + spk + cam + WakeNet: say \"Hi ESP\" → beeps while cam streams" ;;
         wake_doa)    echo "mic + spk + WakeNet + SRP-PHAT: say \"Hi ESP\" → logs angle + beeps" ;;
+        servos)      echo "PCA9685 + speaker: zero all 8 servos, then beep + gentle ±30-tick sweep per channel (rising tone 0→7)" ;;
         sonar)       echo "US-100 sonar alone: UART1 on GPIO43/44, 50 pings @ 10 Hz" ;;
         *)           echo "(no description)" ;;
     esac
@@ -296,6 +297,7 @@ for t in "${TESTS[@]}"; do
         wake_triple) run_test_embedded wake_triple 30 "$SELF_DIR/wake_triple/verify.py" ;;
         wake_doa)    run_test_embedded wake_doa    30 "$SELF_DIR/wake_doa/verify.py"    ;;
         sonar)       run_test_embedded sonar       10 "$SELF_DIR/sonar/verify.py"       ;;
+        servos)      run_test servos  12 servos ;;
         *) echo "unknown test: $t"; FAIL=$((FAIL+1)); RESULTS+=("$(bad)  $t  (unknown)") ;;
     esac
 done
