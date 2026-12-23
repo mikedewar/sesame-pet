@@ -81,6 +81,27 @@ Protocol: send `0x55`, read 2 bytes = distance in mm, temperature-compensated.
 **Do not use the earlier "GPIO 1/2 or 15/16" guess** — GPIO 1 is `BSP_LCD_DATA0`,
 GPIO 15 is a button, GPIO 16 is `BSP_SD_CLK`, all claimed by the Waveshare BSP.
 
+## Servo channels (PCA9685)
+
+Canonical mapping, starting from channel 0 (closest to the I²C/power input side of the board). Each servo is marked on its cable: `L`/`R` for side, `1`/`2` for front/back shoulder, `3`/`4` for front/back knee.
+
+| Ch | Servo mark | Joint                 |
+|---:|------------|-----------------------|
+|  0 | L1         | Front-left shoulder   |
+|  1 | L3         | Front-left knee       |
+|  2 | R1         | Front-right shoulder  |
+|  3 | R3         | Front-right knee      |
+|  4 | L2         | Back-left shoulder    |
+|  5 | L4         | Back-left knee        |
+|  6 | R2         | Back-right shoulder   |
+|  7 | R4         | Back-right knee       |
+
+Channels 8–15 are free (reserved for eyes/neck/tail/future).
+
+Each 3-pin header is **GND – V+ – Signal**, with GND nearest the board edge and signal nearest the chip.
+
+Indexing in code: `channel = leg*2 + joint`, where `leg ∈ {FL=0, FR=1, BL=2, BR=3}` and `joint ∈ {hip=0, knee=1}` — pairs each leg on adjacent channels so a leg's two wires stay together.
+
 ## Pin blacklist (for the S3 variant on this board)
 
 - 43, 44 — USB-serial console (don't use for anything else)
