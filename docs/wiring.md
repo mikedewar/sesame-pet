@@ -114,7 +114,18 @@ The four knee servos do **not** all turn the same way for the same angle command
 
 Any firmware that moves the knees symmetrically (sit, stand, wave, walk) must apply the mirroring in software — a single "knee angle" parameter has to be sent as `angle` to R3/L4 and `180-angle` to L3/R4, or vice versa. Original firmware handles this implicitly because STAND is written out joint-by-joint; our code must do it explicitly in whatever leg-pose abstraction we build.
 
-Shoulder direction convention: still TBD at the time of writing; the original STAND pose has R1=135, R2=45, L1=45, L2=135 — i.e. the same mirror symmetry (R1/L2 vs R2/L1), but confirm on hardware before relying on it.
+### Shoulder direction convention (measured on real hardware, 2026-12-23)
+
+Measured by lifting each foot ~20° off the ground (knee away from stand) and swinging the shoulder 90 → 60 → 120 → 90. Result: **for all four shoulders, decreasing angle = forward, increasing angle = backward**. No mirroring on the shoulders, unlike the knees.
+
+- L1 (front-left shoulder):  `<90` = forward,  `>90` = backward
+- R1 (front-right shoulder): `<90` = forward,  `>90` = backward
+- L2 (back-left shoulder):   `<90` = forward,  `>90` = backward
+- R2 (back-right shoulder):  `<90` = forward,  `>90` = backward
+
+This matches the original Sesame firmware's STAND pose semantics without surprise: the stock pose has R1=135, L1=45, R2=45, L2=135 — i.e. the hips are all splayed *outwards* from 90° (R1/L2 "up-and-out-back", R2/L1 "up-and-out-front"), which is a stationary neutral. The sign convention for walking is what we just measured: subtract to swing forward, add to swing backward, for every shoulder.
+
+Firmware note: shoulders do **not** need mirroring in a leg-pose abstraction. A single "shoulder forward offset" parameter `f` can be applied as `90 - f` to all four shoulders uniformly.
 
 ## Pin blacklist (for the S3 variant on this board)
 
