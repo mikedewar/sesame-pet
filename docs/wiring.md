@@ -83,24 +83,38 @@ GPIO 15 is a button, GPIO 16 is `BSP_SD_CLK`, all claimed by the Waveshare BSP.
 
 ## Servo channels (PCA9685)
 
-Canonical mapping, starting from channel 0 (closest to the I²C/power input side of the board). Each servo is marked on its cable: `L`/`R` for side, `1`/`2` for front/back shoulder, `3`/`4` for front/back knee.
+Canonical mapping. Servos are plugged in **from the far end of the board working back toward the I²C/power input side**: the first servo lands on channel 15, the eighth on channel 8. Channels 0–7 are unused.
+
+Each servo is marked on its cable: `L`/`R` for side, `1`/`2` for front/back shoulder, `3`/`4` for front/back knee.
 
 | Ch | Servo mark | Joint                 |
 |---:|------------|-----------------------|
-|  0 | L1         | Front-left shoulder   |
-|  1 | L3         | Front-left knee       |
-|  2 | R1         | Front-right shoulder  |
-|  3 | R3         | Front-right knee      |
-|  4 | L2         | Back-left shoulder    |
-|  5 | L4         | Back-left knee        |
-|  6 | R2         | Back-right shoulder   |
-|  7 | R4         | Back-right knee       |
+|  15 | L1        | Front-left shoulder   |
+|  14 | L3        | Front-left knee       |
+|  13 | R1        | Front-right shoulder  |
+|  12 | R3        | Front-right knee      |
+|  11 | L2        | Back-left shoulder    |
+|  10 | L4        | Back-left knee        |
+|   9 | R2        | Back-right shoulder   |
+|   8 | R4        | Back-right knee       |
 
-Channels 8–15 are free (reserved for eyes/neck/tail/future).
+Channels 0–7 are free (reserved for eyes/neck/tail/future).
 
 Each 3-pin header is **GND – V+ – Signal**, with GND nearest the board edge and signal nearest the chip.
 
-Indexing in code: `channel = leg*2 + joint`, where `leg ∈ {FL=0, FR=1, BL=2, BR=3}` and `joint ∈ {hip=0, knee=1}` — pairs each leg on adjacent channels so a leg's two wires stay together.
+Indexing in code: `channel = 15 - (leg*2 + joint)`, where `leg ∈ {FL=0, FR=1, BL=2, BR=3}` and `joint ∈ {hip=0, knee=1}` — pairs each leg on adjacent channels so a leg's two wires stay together, counting down from the top of the PCA9685.
+
+### Knee direction convention (measured on real hardware, 2026-12-23)
+
+The four knee servos do **not** all turn the same way for the same angle command — half are mirrored. This matches the original Sesame firmware's STAND pose (`movement-sequences.h`), where R3/L4 stand at 180° and L3/R4 stand at 0°. Measured on this robot at the bench:
+
+- `n R3 170` and `n L4 170` → fold the knee under the body (stand).
+- `n L3 10`  and `n R4 10`  → fold the knee under the body (stand). These two are the mirrored pair.
+- The four-knee STAND pose that physically holds Sesame upright is therefore **L3=10, R3=170, L4=170, R4=10** with all shoulders at 90°.
+
+Any firmware that moves the knees symmetrically (sit, stand, wave, walk) must apply the mirroring in software — a single "knee angle" parameter has to be sent as `angle` to R3/L4 and `180-angle` to L3/R4, or vice versa. Original firmware handles this implicitly because STAND is written out joint-by-joint; our code must do it explicitly in whatever leg-pose abstraction we build.
+
+Shoulder direction convention: still TBD at the time of writing; the original STAND pose has R1=135, R2=45, L1=45, L2=135 — i.e. the same mirror symmetry (R1/L2 vs R2/L1), but confirm on hardware before relying on it.
 
 ## Pin blacklist (for the S3 variant on this board)
 
