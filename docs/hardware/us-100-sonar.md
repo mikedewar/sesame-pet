@@ -42,20 +42,38 @@ Set this once at the bench before you mount the sensor. If the robot's silent, t
 
 Response arrives ~ 10–100 ms after the trigger depending on target distance. Targets closer than ~2 cm or farther than ~4.5 m return a nonsense or zero reading.
 
-## Wiring (sesame-pet pick, not yet soldered)
+## Wiring (sesame-pet, verified 2026-12-23)
 
-Preferred pins on the ESP32-S3-CAM board (see [`esp32-s3-cam.md`](esp32-s3-cam.md) blacklist for why these):
+Plug straight into the Waveshare **UART header** on the board (4-pin PH2.0 socket
+labelled `GND / 3V3 / TXD / RXD`). The socket exposes the ESP32-S3's UART0 pads
+(IO43/IO44); on this board the ESP log path is routed to native USB-serial-JTAG
+instead, so these pins are free to re-mux as a general UART.
 
-| ESP32 pin | US-100 pin |
-|-----------|------------|
-| GPIO 1 → | RX (pin 3, into module)  *— ESP TX* |
-| GPIO 2 ← | TX (pin 2, out of module) *— ESP RX* |
-| 3.3 V    | VCC (pin 1) |
-| GND      | GND (pins 4+5 tied) |
+| Waveshare socket | Wire colour | ESP32-S3 GPIO | US-100 pin |
+|------------------|-------------|---------------|------------|
+| 3V3              | red         | –             | VCC (pin 1) |
+| TXD              | blue        | GPIO 43 (TX)  | RX  (pin 3, into module) |
+| RXD              | yellow      | GPIO 44 (RX)  | TX  (pin 2, out of module) |
+| GND              | black       | –             | GND (pin 4) |
 
-Crossover is RX→TX and TX→RX, as always. Backwards wiring won't damage anything (3.3 V on both sides) — it'll just read nothing.
+Crossover is RX→TX and TX→RX, as always. Backwards wiring won't damage anything
+(3.3 V on both sides) — it'll just read nothing.
 
-Use UART1 or UART2 on the S3 (UART0 is the console). On ESP-IDF, `uart_driver_install` + `uart_set_pin(UART_NUM_1, TX, RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE)`.
+Driver setup (ESP-IDF):
+
+```c
+uart_driver_install(UART_NUM_1, 256, 0, 0, NULL, 0);
+uart_param_config(UART_NUM_1, &cfg);          // 9600 8N1
+uart_set_pin(UART_NUM_1, GPIO_NUM_43, GPIO_NUM_44,
+             UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+```
+
+Needs `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in sdkconfig so UART0 isn't holding
+IO43/44 for the console. The working isolation test lives at
+[`isolation/sonar/`](../../isolation/sonar/).
+
+**Earlier "GPIO 1/2 or 15/16" guesses are wrong** — GPIO 1 is `BSP_LCD_DATA0`,
+GPIO 15 is a button, GPIO 16 is `BSP_SD_CLK` in the Waveshare BSP.
 
 ## Minimal read code sketch
 

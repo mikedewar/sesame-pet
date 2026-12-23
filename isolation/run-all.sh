@@ -5,7 +5,7 @@
 #
 # Usage: ./run-all.sh [test ...]
 #   test ∈ {speaker, mic, camera, loopback, volsweep, mic_cam, spk_cam,
-#           triple, wake_triple}
+#           triple, wake_triple, wake_doa}
 #   default: all of them, in order
 #
 # Requires: IDF_PATH exported and idf.py on PATH (source your ESP-IDF
@@ -64,6 +64,8 @@ describe() {
         spk_cam)     echo "spk + cam concurrent: beeps while cam streams" ;;
         triple)      echo "mic + spk + cam concurrent: 3 scheduled beeps during cam run" ;;
         wake_triple) echo "mic + spk + cam + WakeNet: say \"Hi ESP\" → beeps while cam streams" ;;
+        wake_doa)    echo "mic + spk + WakeNet + SRP-PHAT: say \"Hi ESP\" → logs angle + beeps" ;;
+        sonar)       echo "US-100 sonar alone: UART1 on GPIO43/44, 50 pings @ 10 Hz" ;;
         *)           echo "(no description)" ;;
     esac
 }
@@ -269,7 +271,7 @@ fi
 
 TESTS=("$@")
 if [ ${#TESTS[@]} -eq 0 ]; then
-    TESTS=(speaker mic camera loopback volsweep mic_cam spk_cam triple wake_triple)
+    TESTS=(speaker mic camera loopback volsweep mic_cam spk_cam triple wake_triple wake_doa sonar)
 fi
 
 echo "harness: $(date '+%F %T')  port=$PORT  tick=${TICK}s"
@@ -292,6 +294,8 @@ for t in "${TESTS[@]}"; do
         spk_cam)     run_test_embedded spk_cam     14 "$SELF_DIR/spk_cam/verify.py"     ;;
         triple)      run_test_embedded triple      18 "$SELF_DIR/triple/verify.py"      ;;
         wake_triple) run_test_embedded wake_triple 30 "$SELF_DIR/wake_triple/verify.py" ;;
+        wake_doa)    run_test_embedded wake_doa    30 "$SELF_DIR/wake_doa/verify.py"    ;;
+        sonar)       run_test_embedded sonar       10 "$SELF_DIR/sonar/verify.py"       ;;
         *) echo "unknown test: $t"; FAIL=$((FAIL+1)); RESULTS+=("$(bad)  $t  (unknown)") ;;
     esac
 done

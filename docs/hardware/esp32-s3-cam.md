@@ -106,7 +106,7 @@ Pins to avoid for new wiring on this variant:
 - **7, 8** — shared I²C.
 - Strapping pins (0, 3, 45, 46) — avoid for inputs that are hot at boot.
 
-Candidates for US-100 UART (sonar): GPIO 1/2 or 15/16, but verify against the Waveshare schematic before soldering.
+US-100 UART (sonar) uses the physical **UART header** on the board — IO43 (TXD) + IO44 (RXD) remuxed onto `UART_NUM_1`. Safe because `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` routes the console over USB-JTAG, freeing UART0's pins. See [`us-100-sonar.md`](us-100-sonar.md).
 
 ## Memory
 

@@ -61,15 +61,25 @@ Pin assignments owned by the BSP — treat them as opaque, consume via `esp_code
 ## Sonar (US-100)
 
 UART mode (jumper **ON** for 9600 8N1). 3.3V native, no level shifter needed.
+Verified working 2026-12-23 at ~70 cm with 50/50 plausible reads.
 
-| Signal           | GPIO                    |
-|------------------|-------------------------|
-| US-100 TX → ESP RX | TBD (avoid 43/44 — USB-serial; avoid DVP + SCCB pins) |
-| US-100 RX → ESP TX | TBD                     |
+Use the **physical "UART" header** on the board. It's the UART0 pads (U0TXD/U0RXD)
+brought out to a 4-pin PH2.0 socket — GND, 3V3, TXD, RXD. Safe to re-purpose for
+the sonar because the ESP console goes out via native USB-serial-JTAG
+(`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`), so UART0's pins are free to re-mux onto
+`UART_NUM_1`.
+
+| Signal             | ESP32-S3 GPIO | Waveshare socket |
+|--------------------|---------------|------------------|
+| US-100 TX → ESP RX | GPIO 44       | RXD (yellow)     |
+| US-100 RX → ESP TX | GPIO 43       | TXD (blue)       |
+| 3V3                | –             | 3V3 (red)        |
+| GND                | –             | GND (black)      |
 
 Protocol: send `0x55`, read 2 bytes = distance in mm, temperature-compensated.
 
-Candidate pins: GPIO 1/2 or 15/16 — verify against the Waveshare schematic before soldering.
+**Do not use the earlier "GPIO 1/2 or 15/16" guess** — GPIO 1 is `BSP_LCD_DATA0`,
+GPIO 15 is a button, GPIO 16 is `BSP_SD_CLK`, all claimed by the Waveshare BSP.
 
 ## Pin blacklist (for the S3 variant on this board)
 
