@@ -27,6 +27,13 @@
 #include "esp_timer.h"
 #include "nvs_flash.h"
 
+#if CONFIG_SESAME_DIAG_ENABLE
+#include "diag.h"
+#include "diag_cmds.h"
+#endif
+
+#include "wake_beep.h"
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -432,6 +439,7 @@ static void detect_task(void *arg)
         if (res->wakeup_state == WAKENET_DETECTED) {
             s_wakeword_hit++;
             ESP_LOGI(TAG, "wakeword detected (#%d)", s_wakeword_hit);
+            wake_beep_trigger(s_wakeword_hit);
 
             if (s_doa && doa_ring && doa_scratch) {
                 if (xSemaphoreTake(mic_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
@@ -1118,6 +1126,11 @@ void app_main(void)
 {
     log_tap_install();
     ESP_ERROR_CHECK(nvs_flash_init());
+#if CONFIG_SESAME_DIAG_ENABLE
+    /* Start diag before any blocking bring-up so the board is reachable
+     * even when Wi-Fi/camera/mic init hang. */
+    diag_start();
+#endif
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(example_connect());
@@ -1131,10 +1144,34 @@ void app_main(void)
         ESP_LOGE(TAG, "mic start failed (continuing without audio)");
     }
 
+    /* Open the ES8311 speaker handle BEFORE init_camera: the camera driver
+     * creates a parallel I2C master on the shared SCCB bus which zombifies
+     * every ES8311/IOE handle opened after it (see memory note
+     * esp32-camera-sccb-pins-trap). Opening the codec first means the live
+     * handle survives; opening it afterwards hits bsp_audio_codec_speaker_init
+     * assert at es8311_dev and crash-loops the board. */
+    if (wake_beep_start() != ESP_OK) {
+        ESP_LOGW(TAG, "wake_beep start failed (continuing silent)");
+    }
+
     if (init_camera() != ESP_OK) {
         ESP_LOGE(TAG, "camera init failed, halting");
         return;
     }
+#if CONFIG_SESAME_DIAG_ENABLE
+    diag_mic_source_t src = {
+        .lock        = mic_lock,
+        .ring        = mic_ring,
+        .write       = &mic_ring_write,
+        .total       = &mic_ring_total,
+        .frames      = MIC_RING_FRAMES,
+        .sample_rate = MIC_SAMPLE_RATE,
+        .raw_ring    = doa_ring,
+        .raw_write   = &doa_ring_write,
+        .raw_frames  = DOA_RING_FRAMES,
+    };
+    diag_cmds_register(&src);
+#endif
 #if defined(CONFIG_CAMERA_AF_SUPPORT) && CONFIG_CAMERA_AF_SUPPORT
     (void)init_autofocus();
 #endif
@@ -1150,10 +1187,16 @@ void app_main(void)
 {
     log_tap_install();
     ESP_ERROR_CHECK(nvs_flash_init());
+#if CONFIG_SESAME_DIAG_ENABLE
+    diag_start();
+#endif
     ESP_LOGI(TAG, "SESAME mic-sanity mode (no Wi-Fi, no camera)");
     if (start_mic() != ESP_OK) {
         ESP_LOGE(TAG, "mic start failed, halting");
         return;
+    }
+    if (wake_beep_start() != ESP_OK) {
+        ESP_LOGW(TAG, "wake_beep start failed (continuing silent)");
     }
     start_doa();
     ESP_LOGI(TAG, "mic-sanity ready; clap near the board to see the levels move");

@@ -5,14 +5,14 @@ Pass criteria:
   - AFE ready line present
   - at least one 'listen' line with frames > 0 (AFE actually fed)
   - ≥1 WAKE line (operator must say 'Hi ESP' during capture)
-  - every WAKE has BEEPS_PER_WAKE start/end pairs (default 2)
+  - every WAKE has BEEPS_PER_WAKE start/end pairs (default 3)
   - ≥10 cam frames, all 800×600, every len > 1 KB
   - no panic / abort / Guru Meditation
 """
 import re, sys
 from pathlib import Path
 
-BEEPS_PER_WAKE = 2
+BEEPS_PER_WAKE = 3
 MIN_CAM = 10
 
 LOG = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/wake_triple.log")

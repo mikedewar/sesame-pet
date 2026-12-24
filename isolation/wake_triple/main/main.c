@@ -47,13 +47,14 @@ static const char *TAG = "iso_wt";
 #define GAIN_DB         42
 #define VOLUME          80
 #define AMPLITUDE       26000
-#define BEEP_MS         200
-#define GAP_MS          120
-#define BEEPS_PER_WAKE  2
+#define BEEPS_PER_WAKE  3
 
-/* Questioning two-note rise, a perfect fourth: 700 Hz → 1100 Hz. */
-static const int s_beep_freqs[BEEPS_PER_WAKE] = { 700, 1100 };
-#define N_FRAMES        20
+/* "curious_v2" motif: rising C5 → F5 → A5 (C-major tonic/sub-dominant/sub-mediant).
+ * Pitches and per-note timing lifted from robot_sounds_v2/curious_v2.wav. */
+static const int s_beep_freqs[BEEPS_PER_WAKE]   = { 523, 698, 880 };
+static const int s_beep_ms[BEEPS_PER_WAKE]      = { 180, 105, 180 };
+static const int s_beep_gap_ms[BEEPS_PER_WAKE-1] = { 40, 25 };
+#define N_FRAMES        240
 
 /* AFE wants 16-bit input; RMNM = reference/mic/null/mic = 4 interleaved
  * int16 slots per sample. RAW_CHANNELS MUST match the number of letters
@@ -151,9 +152,9 @@ static void beep_task(void *arg)
         for (int b = 0; b < BEEPS_PER_WAKE; b++) {
             ESP_LOGI(TAG, "BEEP wake=%d beep=%d hz=%d start_us=%lld",
                      ev, b, s_beep_freqs[b], esp_timer_get_time());
-            write_sine(BEEP_MS, s_beep_freqs[b]);
+            write_sine(s_beep_ms[b], s_beep_freqs[b]);
             ESP_LOGI(TAG, "BEEP wake=%d beep=%d end_us=%lld",   ev, b, esp_timer_get_time());
-            if (b + 1 < BEEPS_PER_WAKE) vTaskDelay(pdMS_TO_TICKS(GAP_MS));
+            if (b + 1 < BEEPS_PER_WAKE) vTaskDelay(pdMS_TO_TICKS(s_beep_gap_ms[b]));
         }
         /* Let the amp drain before we cut it — otherwise the tail of the
          * last beep is lost and we get a click as the stage powers down. */
@@ -338,4 +339,13 @@ void app_main(void)
     xTaskCreatePinnedToCore(feed_task,  "feed",  8192, NULL, 5,  NULL, 0);
     xTaskCreatePinnedToCore(fetch_task, "fetch", 8192, NULL, 5,  NULL, 1);
     xTaskCreatePinnedToCore(cam_task,   "cam",   8192, NULL, 4,  NULL, 1);
+
+    /* Boot self-test: fire one fake wake 1 s in so we can prove the speaker
+     * path works end-to-end before anyone tries to say "Hi ESP". If the
+     * motif plays here but not after a real wake, the detector is the bug;
+     * if no sound at all, amp/codec is the bug. */
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    int bootwake = 0;
+    xQueueSend(s_beep_q, &bootwake, 0);
+    ESP_LOGI(TAG, "BOOT self-test: queued fake wake=0");
 }

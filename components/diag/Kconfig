@@ -1,0 +1,13 @@
+menu "Sesame diagnostic interface"
+
+    config SESAME_DIAG_ENABLE
+        bool "Enable USB-serial diagnostic command interface"
+        default n
+        help
+            When enabled, main() calls diag_start() during init. Hosts
+            can send line-delimited JSON commands (e.g. {"command":"ping"})
+            to the native USB-serial console and receive JSON responses
+            on the same stream. Existing ESP_LOG output is preserved; the
+            host must filter non-JSON lines.
+
+endmenu

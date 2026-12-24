@@ -1,0 +1,29 @@
+# QEMU overlay — minimal diag-only firmware for qemu-system-xtensa.
+#
+# Keep this list small. Everything extra just lengthens the boot path
+# under emulation. The only *required* lines are the two SESAME ones;
+# the rest routes stdio onto the UART0 that the QEMU "esp32s3" machine
+# exposes as `serial0`, which is where our diag protocol wants to live.
+CONFIG_SESAME_DIAG_ENABLE=y
+CONFIG_SESAME_DIAG_ONLY=y
+
+# Route newlib stdio to UART0 (QEMU's `-serial` goes here). The default
+# ESP_CONSOLE picks USB-serial-JTAG which QEMU's esp32s3 machine doesn't
+# model — so stdin/stdout would both go to /dev/null.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+# No USB-serial-JTAG, no USB-OTG console — avoid pulling those drivers in.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=n
+CONFIG_ESP_CONSOLE_USB_CDC=n
+
+# Custom partition table; drop the 7MB srmodels spiffs partition — this
+# build has no esp-sr. Keeps flash at the QEMU-friendly 4MB default.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_qemu.csv"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# QEMU's esp32s3 machine occasionally faults inside the task-WDT ISR
+# right at main_task startup (LoadProhibited inside vPortExitCritical).
+# We don't need the watchdog for a diag-only regression test; keep it
+# off under QEMU so boot is deterministic.
+CONFIG_ESP_TASK_WDT_INIT=n
+CONFIG_ESP_INT_WDT=n

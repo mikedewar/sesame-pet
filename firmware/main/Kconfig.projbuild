@@ -1,5 +1,16 @@
 menu "Sesame-pet configuration"
 
+    config SESAME_DIAG_ONLY
+        bool "Diag-only build (phase-4 QEMU target)"
+        default n
+        help
+            Minimal firmware that brings up only the diagnostic JSON command
+            loop over stdio. No Wi-Fi, no camera, no codec, no esp-sr. Used
+            to run the firmware under qemu-system-xtensa for the QEMU test
+            layer, so the diag protocol can be exercised with no board
+            attached. When this is on, CONFIG_SESAME_DIAG_ENABLE should
+            also be on.
+
     config SESAME_MIC_TEST
         bool "Mic-sanity mode (skip Wi-Fi & camera, log mic levels to USB-serial)"
         default n

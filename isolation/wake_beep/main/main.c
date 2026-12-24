@@ -39,12 +39,19 @@ static const char *TAG = "iso_wake";
 #define CH              2
 #define BITS            32
 #define GAIN_DB         42         /* esp-sr reference designs use the full PGA */
-#define TONE_HZ         1200
 #define VOLUME          80
 #define AMPLITUDE       26000
-#define BEEP_MS         200
-#define GAP_MS          120
-#define BEEPS_PER_WAKE  2
+
+/* "curious_v2" motif: C5 → F5 → A5, same as wake_triple / firmware main.
+ * Keep in sync with firmware/main/wake_beep.c. */
+#define BEEPS_PER_WAKE  3
+static const int s_beep_freqs[BEEPS_PER_WAKE]   = { 523, 698, 880 };
+static const int s_beep_ms[BEEPS_PER_WAKE]      = { 180, 105, 180 };
+static const int s_beep_gap_ms[BEEPS_PER_WAKE-1] = { 40, 25 };
+
+/* NS4150B amp settle times — pre-roll and tail drain. */
+#define AMP_PRE_ROLL_MS 30
+#define AMP_TAIL_MS     50
 
 /* AFE wants 16-bit input. Our feed layout is RMNM (reference/mic/null/mic)
  * = 4 channels, like the full firmware. */
@@ -68,11 +75,11 @@ static QueueHandle_t s_beep_q;
 #define SINE_FPC 512
 static int32_t s_sine_buf[SINE_FPC * CH];
 
-static void write_sine(int ms)
+static void write_sine(int ms, int freq_hz)
 {
     const size_t bytes = SINE_FPC * CH * sizeof(int32_t);
     static double phase = 0.0;
-    const double step = 2.0 * M_PI * (double)TONE_HZ / (double)SR;
+    const double step = 2.0 * M_PI * (double)freq_hz / (double)SR;
     int64_t t_end = esp_timer_get_time() + (int64_t)ms * 1000;
     while (esp_timer_get_time() < t_end) {
         for (int i = 0; i < SINE_FPC; i++) {
@@ -92,14 +99,24 @@ static void beep_task(void *arg)
     int ev;
     while (atomic_load(&s_run)) {
         if (xQueueReceive(s_beep_q, &ev, pdMS_TO_TICKS(100)) != pdTRUE) continue;
-        if (s_ioe) esp_io_expander_set_level(s_ioe, IO_EXPANDER_PIN_NUM_4, 1);
-        for (int b = 0; b < BEEPS_PER_WAKE; b++) {
-            ESP_LOGI(TAG, "BEEP wake=%d beep=%d start_us=%lld", ev, b, esp_timer_get_time());
-            write_sine(BEEP_MS);
-            ESP_LOGI(TAG, "BEEP wake=%d beep=%d end_us=%lld",   ev, b, esp_timer_get_time());
-            if (b + 1 < BEEPS_PER_WAKE) vTaskDelay(pdMS_TO_TICKS(GAP_MS));
+        if (s_ioe) {
+            esp_err_t aerr = esp_io_expander_set_level(s_ioe, IO_EXPANDER_PIN_NUM_4, 1);
+            ESP_LOGI(TAG, "amp on: 0x%x", aerr);
         }
-        if (s_ioe) esp_io_expander_set_level(s_ioe, IO_EXPANDER_PIN_NUM_4, 0);
+        vTaskDelay(pdMS_TO_TICKS(AMP_PRE_ROLL_MS));
+        for (int b = 0; b < BEEPS_PER_WAKE; b++) {
+            ESP_LOGI(TAG, "BEEP wake=%d beep=%d hz=%d start_us=%lld",
+                     ev, b, s_beep_freqs[b], esp_timer_get_time());
+            write_sine(s_beep_ms[b], s_beep_freqs[b]);
+            ESP_LOGI(TAG, "BEEP wake=%d beep=%d end_us=%lld",
+                     ev, b, esp_timer_get_time());
+            if (b + 1 < BEEPS_PER_WAKE) vTaskDelay(pdMS_TO_TICKS(s_beep_gap_ms[b]));
+        }
+        vTaskDelay(pdMS_TO_TICKS(AMP_TAIL_MS));
+        if (s_ioe) {
+            esp_err_t aerr = esp_io_expander_set_level(s_ioe, IO_EXPANDER_PIN_NUM_4, 0);
+            ESP_LOGI(TAG, "amp off: 0x%x", aerr);
+        }
     }
     vTaskDelete(NULL);
 }
@@ -213,4 +230,17 @@ void app_main(void)
     xTaskCreatePinnedToCore(beep_task,  "beep",  8192, NULL, 6,  NULL, 0);
     xTaskCreatePinnedToCore(feed_task,  "feed",  8192, NULL, 5,  NULL, 0);
     xTaskCreatePinnedToCore(fetch_task, "fetch", 8192, NULL, 5,  NULL, 1);
+
+    /* Boot self-test: fire two fake wakes (1s and 4s in) so we prove the
+     * speaker path works end-to-end without the user needing to say the
+     * wake-word. No camera in this isolation, so if these are silent then
+     * the amp path itself is broken. */
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    int bootwake = -1;
+    xQueueSend(s_beep_q, &bootwake, 0);
+    ESP_LOGI(TAG, "BOOT self-test 1: queued fake wake=-1");
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    bootwake = -2;
+    xQueueSend(s_beep_q, &bootwake, 0);
+    ESP_LOGI(TAG, "BOOT self-test 2: queued fake wake=-2");
 }

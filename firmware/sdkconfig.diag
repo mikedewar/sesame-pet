@@ -1,0 +1,5 @@
+# Overlay that turns on the diagnostic JSON interface on USB serial.
+# Use with:
+#   SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.override;sdkconfig.diag" \
+#   idf.py build
+CONFIG_SESAME_DIAG_ENABLE=y
