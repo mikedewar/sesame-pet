@@ -1,0 +1,5 @@
+# Copy to sdkconfig.override and fill in your Wi-Fi credentials.
+# sdkconfig.override is .gitignored.
+CONFIG_EXAMPLE_WIFI_SSID="your-ssid"
+CONFIG_EXAMPLE_WIFI_PASSWORD="your-psk"
+CONFIG_EXAMPLE_WIFI_AUTH_WPA2_PSK=y

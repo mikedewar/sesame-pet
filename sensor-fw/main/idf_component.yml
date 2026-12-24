@@ -1,0 +1,8 @@
+dependencies:
+  idf: '>=5.3'
+  espressif/esp32-camera: ^2.2.0
+  waveshare/esp32_s3_cam_ovxxxx: ^1.0.0
+  waveshare/custom_io_expander_ch32v003: ^1.0.1
+  espressif/button: ^4.1.4
+  protocol_examples_common:
+    path: ${IDF_PATH}/examples/common_components/protocol_examples_common
