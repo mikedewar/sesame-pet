@@ -15,6 +15,23 @@ isolation/*/sdkconfig.bak.*
 isolation/*/sdkconfig.pre-*
 isolation/logs/
 
+# sensor-fw ESP-IDF project
+sensor-fw/build/
+sensor-fw/managed_components/
+sensor-fw/dependencies.lock
+sensor-fw/sdkconfig
+sensor-fw/sdkconfig.old
+sensor-fw/sdkconfig.bak.*
+sensor-fw/sdkconfig.pre-*
+sensor-fw/sdkconfig.override
+sensor-fw/sdkconfig.override.*backup*
+
+# QEMU build tree (derivative of firmware/)
+firmware/build-qemu/
+
+# Scratch audio assets (previews/samples not source-of-truth)
+robot_sounds_v2.zip
+
 # Local Kconfig override with Wi-Fi creds — never committed.
 # Copy sdkconfig.override.example to sdkconfig.override and fill in.
 firmware/sdkconfig.override
