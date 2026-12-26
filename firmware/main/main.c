@@ -224,6 +224,20 @@ static esp_err_t pca_set_pwm(uint8_t ch, uint16_t on, uint16_t off)
     return i2c_master_transmit(s_pca, buf, sizeof(buf), 1000);
 }
 
+/* Program SLEEP → PRESCALE → WAKE(AI=1). Idempotent; safe to call again
+ * at runtime to recover from a lost MODE1 state (e.g. the chip lost power
+ * via servo-rail brownout and came back at the POR default of 0x01). */
+static esp_err_t pca_program_mode1_and_prescale(void)
+{
+    esp_err_t r;
+    if ((r = pca_write8(PCA9685_MODE1, PCA9685_MODE1_SLEEP)) != ESP_OK) return r;
+    uint8_t prescale = (uint8_t)lroundf(25000000.0f / (4096.0f * (float)SERVO_FREQ_HZ)) - 1;
+    if ((r = pca_write8(PCA9685_PRESCALE, prescale)) != ESP_OK) return r;
+    if ((r = pca_write8(PCA9685_MODE1, PCA9685_MODE1_WAKE)) != ESP_OK) return r;
+    vTaskDelay(pdMS_TO_TICKS(5));
+    return ESP_OK;
+}
+
 static esp_err_t pca_init(void)
 {
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
@@ -241,13 +255,26 @@ static esp_err_t pca_init(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, PCA9685_MODE1_SLEEP));
-    uint8_t prescale = (uint8_t)lroundf(25000000.0f / (4096.0f * (float)SERVO_FREQ_HZ)) - 1;
-    ESP_ERROR_CHECK(pca_write8(PCA9685_PRESCALE, prescale));
-    ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, PCA9685_MODE1_WAKE));  /* AI=1 mandatory */
-    vTaskDelay(pdMS_TO_TICKS(5));
+    ESP_ERROR_CHECK(pca_program_mode1_and_prescale());
     for (int i = 0; i < SESAME_SERVO_COUNT; i++) s_logical_pos_deg[i] = 90;
     return ESP_OK;
+}
+
+/* Verify MODE1 still has AI=1. If the chip looks like it's been power-cycled
+ * (MODE1 lost the AI bit, usually reads back as 0x01 = POR default), re-run
+ * the wake sequence. Must be called with s_pca_mutex held. */
+static void pca_recover_if_drifted(void)
+{
+    uint8_t m1 = 0xFF;
+    uint8_t reg = PCA9685_MODE1;
+    esp_err_t rr = i2c_master_transmit_receive(s_pca, &reg, 1, &m1, 1, 500);
+    if (rr == ESP_OK && (m1 & 0x20) == 0) {
+        ESP_LOGW(TAG, "PCA9685 MODE1=0x%02X (AI=0) — reprogramming", m1);
+        esp_err_t r = pca_program_mode1_and_prescale();
+        if (r != ESP_OK) {
+            ESP_LOGE(TAG, "PCA9685 recovery failed: %s", esp_err_to_name(r));
+        }
+    }
 }
 
 static void servo_write(int logical_ch, int deg)
@@ -257,6 +284,7 @@ static void servo_write(int logical_ch, int deg)
     if (deg > 180) deg = 180;
     uint8_t phys = s_logical_to_physical[logical_ch];
     if (xSemaphoreTake(s_pca_mutex, portMAX_DELAY) == pdTRUE) {
+        pca_recover_if_drifted();
         esp_err_t r = pca_set_pwm(phys, 0, deg_to_ticks(deg));
         if (r == ESP_OK) {
             s_logical_pos_deg[logical_ch] = deg;
