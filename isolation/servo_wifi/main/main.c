@@ -112,7 +112,7 @@ static void user_led_task(void *arg)
  *   Logical 7 L4 = back-left   knee     → physical 10
  */
 static const uint8_t s_logical_to_physical[SESAME_SERVO_COUNT] = {
-    13,  9, 15, 11,  8, 12, 14, 10,
+     0,  1,  2,  3,  4,  5,  6,  7,
 };
 
 static const char *const s_logical_name[SESAME_SERVO_COUNT] = {

@@ -180,7 +180,7 @@ static esp_err_t init_camera(void)
 /* Logical ServoName → physical PCA9685 channel on this robot,
  * from docs/wiring.md. Logical 0..7 = R1 R2 L1 L2 R4 R3 L3 L4. */
 static const uint8_t s_logical_to_physical[SESAME_SERVO_COUNT] = {
-    13,  9, 15, 11,  8, 12, 14, 10,
+     0,  1,  2,  3,  4,  5,  6,  7,
 };
 static const char *const s_logical_name[SESAME_SERVO_COUNT] = {
     "R1", "R2", "L1", "L2", "R4", "R3", "L3", "L4",
@@ -249,8 +249,13 @@ static void servo_write(int logical_ch, int deg)
     if (deg > 180) deg = 180;
     uint8_t phys = s_logical_to_physical[logical_ch];
     if (xSemaphoreTake(s_pca_mutex, portMAX_DELAY) == pdTRUE) {
-        pca_set_pwm(phys, 0, deg_to_ticks(deg));
-        s_logical_pos_deg[logical_ch] = deg;
+        esp_err_t r = pca_set_pwm(phys, 0, deg_to_ticks(deg));
+        if (r == ESP_OK) {
+            s_logical_pos_deg[logical_ch] = deg;
+        } else {
+            ESP_LOGW(TAG, "servo %d (phys %d) I2C NAK: %s",
+                     logical_ch, phys, esp_err_to_name(r));
+        }
         xSemaphoreGive(s_pca_mutex);
     }
 }

@@ -83,26 +83,30 @@ GPIO 15 is a button, GPIO 16 is `BSP_SD_CLK`, all claimed by the Waveshare BSP.
 
 ## Servo channels (PCA9685)
 
-Canonical mapping. Servos are plugged in **from the far end of the board working back toward the I²C/power input side**: the first servo lands on channel 15, the eighth on channel 8. Channels 0–7 are unused.
+Canonical mapping, **updated 2026-12-26**: servos are on PCA9685 channels **0–7** (not 15..8 as previously documented). The eight outputs carry the robot's joints in logical order `R1 R2 L1 L2 R4 R3 L3 L4`.
 
 Each servo is marked on its cable: `L`/`R` for side, `1`/`2` for front/back shoulder, `3`/`4` for front/back knee.
 
 | Ch | Servo mark | Joint                 |
 |---:|------------|-----------------------|
-|  15 | L1        | Front-left shoulder   |
-|  14 | L3        | Front-left knee       |
-|  13 | R1        | Front-right shoulder  |
-|  12 | R3        | Front-right knee      |
-|  11 | L2        | Back-left shoulder    |
-|  10 | L4        | Back-left knee        |
-|   9 | R2        | Back-right shoulder   |
-|   8 | R4        | Back-right knee       |
+|   0 | R1        | Front-right shoulder  |
+|   1 | R2        | Back-right shoulder   |
+|   2 | L1        | Front-left shoulder   |
+|   3 | L2        | Back-left shoulder    |
+|   4 | R4        | Back-right knee       |
+|   5 | R3        | Front-right knee      |
+|   6 | L3        | Front-left knee       |
+|   7 | L4        | Back-left knee        |
 
-Channels 0–7 are free (reserved for eyes/neck/tail/future).
+Channels 8–15 are free (reserved for eyes/neck/tail/future).
 
 Each 3-pin header is **GND – V+ – Signal**, with GND nearest the board edge and signal nearest the chip.
 
-Indexing in code: `channel = 15 - (leg*2 + joint)`, where `leg ∈ {FL=0, FR=1, BL=2, BR=3}` and `joint ∈ {hip=0, knee=1}` — pairs each leg on adjacent channels so a leg's two wires stay together, counting down from the top of the PCA9685.
+### PCA9685 init — AI=1 is mandatory (2026-12-26)
+
+The wake sequence after prescale must set **MODE1 = 0x20** (clear SLEEP + set AI, the auto-increment bit). Writing `0x00` leaves AI off; a 5-byte LED-register burst `[reg, ONL, ONH, OFFL, OFFH]` then collapses into four overwrites of LED*_ON_L and the servo never moves, even though every I²C transmit returns ACK. See `isolation/servo_one/` for the reference minimal sequence.
+
+RESTART is not required for a fresh wake — datasheet §7.3.1.1 says it is only needed to resume PWM state after a prior sleep.
 
 ### Knee direction convention (measured on real hardware, 2026-12-23)
 
