@@ -167,6 +167,14 @@ static esp_err_t init_camera(void)
 #define PCA9685_PRESCALE    0xFE
 #define PCA9685_LED0_ON_L   0x06
 
+/* MODE1 bits. Do NOT change the wake value: AI=1 is mandatory for the
+ * multi-byte LED-register bursts this driver uses. Writing wake=0x00
+ * leaves AI off and every servo write silently collapses into four
+ * overwrites of LED*_ON_L — the chip ACKs but nothing moves. Learned
+ * the hard way 2026-12-26; see docs/wiring.md § "PCA9685 init". */
+#define PCA9685_MODE1_SLEEP 0x10
+#define PCA9685_MODE1_WAKE  0x20  /* clear SLEEP + set AI (auto-increment) */
+
 #define SERVO_FREQ_HZ       50
 #define PERIOD_US           20000
 #define PWM_RESOLUTION      4096
@@ -233,10 +241,10 @@ static esp_err_t pca_init(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, 0x10));  /* sleep */
+    ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, PCA9685_MODE1_SLEEP));
     uint8_t prescale = (uint8_t)lroundf(25000000.0f / (4096.0f * (float)SERVO_FREQ_HZ)) - 1;
     ESP_ERROR_CHECK(pca_write8(PCA9685_PRESCALE, prescale));
-    ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, 0x20));  /* wake + auto-inc */
+    ESP_ERROR_CHECK(pca_write8(PCA9685_MODE1, PCA9685_MODE1_WAKE));  /* AI=1 mandatory */
     vTaskDelay(pdMS_TO_TICKS(5));
     for (int i = 0; i < SESAME_SERVO_COUNT; i++) s_logical_pos_deg[i] = 90;
     return ESP_OK;
