@@ -85,7 +85,9 @@ static void user_led_task(void *arg)
 
 /* ================= PCA9685 =============================================== */
 
-#define PCA9685_ADDR        0x40
+/* Moved off 0x40 (ES7210 codec address collision on this BSP) by bridging A5
+ * on the Waveshare PCA9685 breakout — see memory pca9685-off-0x40. */
+#define PCA9685_ADDR        0x60
 #define PCA9685_MODE1       0x00
 #define PCA9685_MODE2       0x01
 #define PCA9685_PRESCALE    0xFE
@@ -128,12 +130,18 @@ static uint16_t deg_to_ticks(int deg)
 static esp_err_t pca_write8(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { reg, val };
-    return i2c_master_transmit(s_pca, buf, sizeof(buf), 1000);
+    esp_err_t r = i2c_master_transmit(s_pca, buf, sizeof(buf), 1000);
+    ESP_LOGI(TAG, "[PCA-W] reg=0x%02X val=0x%02X rc=%s",
+             reg, val, esp_err_to_name(r));
+    return r;
 }
 
 static esp_err_t pca_read8(uint8_t reg, uint8_t *out)
 {
-    return i2c_master_transmit_receive(s_pca, &reg, 1, out, 1, 500);
+    esp_err_t r = i2c_master_transmit_receive(s_pca, &reg, 1, out, 1, 500);
+    ESP_LOGI(TAG, "[PCA-R] reg=0x%02X -> 0x%02X rc=%s",
+             reg, (unsigned)(out ? *out : 0xFF), esp_err_to_name(r));
+    return r;
 }
 
 /* Read a single channel's LED_OFF 12-bit tick count; returns 0 on error. */
@@ -234,13 +242,19 @@ fail:
 
 static esp_err_t pca_program_mode1_and_prescale(void)
 {
+    ESP_LOGI(TAG, "[PCA-INIT] >>> enter program(sleep->prescale->wake)");
     esp_err_t r;
-    if ((r = pca_write8(PCA9685_MODE1, 0x10)) != ESP_OK) return r;
+    if ((r = pca_write8(PCA9685_MODE1, 0x10)) != ESP_OK) goto done;
     uint8_t prescale = (uint8_t)lroundf(25000000.0f / (4096.0f * (float)SERVO_FREQ_HZ)) - 1;
-    if ((r = pca_write8(PCA9685_PRESCALE, prescale)) != ESP_OK) return r;
-    if ((r = pca_write8(PCA9685_MODE1, 0x20)) != ESP_OK) return r;  /* wake + AI */
+    if ((r = pca_write8(PCA9685_PRESCALE, prescale)) != ESP_OK) goto done;
+    if ((r = pca_write8(PCA9685_MODE1, 0x20)) != ESP_OK) goto done;  /* wake + AI */
     vTaskDelay(pdMS_TO_TICKS(5));
-    return ESP_OK;
+    uint8_t m1_check = 0xFF;
+    pca_read8(PCA9685_MODE1, &m1_check);
+    ESP_LOGI(TAG, "[PCA-INIT] post-wake MODE1=0x%02X (expect 0x20)", m1_check);
+done:
+    ESP_LOGI(TAG, "[PCA-INIT] <<< exit rc=%s", esp_err_to_name(r));
+    return r;
 }
 
 static esp_err_t pca_init(void)
@@ -254,8 +268,11 @@ static esp_err_t pca_init(void)
         .scl_speed_hz    = 400000,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &devcfg, &s_pca));
+    ESP_LOGI(TAG, "[PCA-INIT] device added @0x%02X", PCA9685_ADDR);
 
-    if (i2c_master_probe(bus, PCA9685_ADDR, 100) != ESP_OK) {
+    esp_err_t probe_rc = i2c_master_probe(bus, PCA9685_ADDR, 100);
+    ESP_LOGI(TAG, "[PCA-INIT] probe rc=%s", esp_err_to_name(probe_rc));
+    if (probe_rc != ESP_OK) {
         ESP_LOGE(TAG, "PCA9685 not ACKing at 0x%02X", PCA9685_ADDR);
         return ESP_ERR_NOT_FOUND;
     }
@@ -269,6 +286,7 @@ static esp_err_t pca_init(void)
 
     esp_err_t pr = pca_program_mode1_and_prescale();
     pca_dump_state("boot-post");
+    pca_dump_state("post-init-return");
     return pr;
 }
 
@@ -662,6 +680,40 @@ static esp_err_t h_diag(httpd_req_t *req)
     return send_text(req, 200, body);
 }
 
+/* /raw — full PCA9685 state: MODE1, MODE2, PRESCALE + every LED register. */
+static esp_err_t h_raw(httpd_req_t *req)
+{
+    if (xSemaphoreTake(s_pca_mutex, portMAX_DELAY) != pdTRUE) {
+        return send_text(req, 500, "mutex\n");
+    }
+
+    uint8_t m1 = 0xFF, m2 = 0xFF, pre = 0xFF;
+    pca_read8(PCA9685_MODE1,    &m1);
+    pca_read8(PCA9685_MODE2,    &m2);
+    pca_read8(PCA9685_PRESCALE, &pre);
+    uint8_t led[64];
+    for (int i = 0; i < 64; i++) {
+        uint8_t reg = (uint8_t)(PCA9685_LED0_ON_L + i);
+        if (pca_read8(reg, &led[i]) != ESP_OK) led[i] = 0xFF;
+    }
+
+    xSemaphoreGive(s_pca_mutex);
+
+    char body[640];
+    int n = snprintf(body, sizeof(body),
+        "{\"mode1\":\"0x%02X\",\"mode2\":\"0x%02X\",\"prescale\":\"0x%02X\","
+        "\"uptime_ms\":%llu,\"led_regs\":[",
+        m1, m2, pre,
+        (unsigned long long)(esp_timer_get_time() / 1000));
+    for (int i = 0; i < 64; i++) {
+        n += snprintf(body + n, sizeof(body) - n, "%s%u", i ? "," : "", led[i]);
+    }
+    snprintf(body + n, sizeof(body) - n, "]}\n");
+
+    httpd_resp_set_type(req, "application/json");
+    return send_text(req, 200, body);
+}
+
 static httpd_handle_t start_http(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -678,6 +730,7 @@ static httpd_handle_t start_http(void)
         { .uri = "/stop",       .method = HTTP_GET, .handler = h_stop },
         { .uri = "/gait_delay", .method = HTTP_GET, .handler = h_gait_delay },
         { .uri = "/diag",       .method = HTTP_GET, .handler = h_diag },
+        { .uri = "/raw",        .method = HTTP_GET, .handler = h_raw },
         { .uri = "/probe",      .method = HTTP_GET, .handler = h_probe },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -699,26 +752,41 @@ void app_main(void)
     ESP_ERROR_CHECK(bsp_i2c_init());
     ESP_ERROR_CHECK(bsp_io_expander_init());
 
+    /* Address-hunt: PCA9685 was moved off 0x40 to dodge the ES7210 collision.
+     * Scan the bus BEFORE pca_init so we see where the chip landed even if
+     * pca_init's probe fails at the compiled address. */
+    i2c_bus_scan("addr-hunt");
+
     xTaskCreate(user_led_task, "user_led", 2048, NULL, 2, NULL);
 
     s_pca_mutex = xSemaphoreCreateMutex();
     s_motion_wake = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(pca_init());
+    esp_err_t pca_rc = pca_init();
+    if (pca_rc != ESP_OK) {
+        ESP_LOGE(TAG, "pca_init failed: %s — staying up so HTTP + scan still work",
+                 esp_err_to_name(pca_rc));
+    }
+    pca_dump_state("after-pca-init");
     for (int ch = 0; ch < NUM_PCA_CHANNELS; ch++) s_physical_pos_deg[ch] = 90;
 
     xTaskCreate(motion_task, "motion", 6144, NULL, 5, NULL);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    pca_dump_state("after-motion-task");
 
     /* Boot-up pose: send every servo to 90° (hip-neutral) so the robot
      * doesn't strain against its mechanical limits when the servo rail
      * is reconnected — STAND is what we're actively debugging. */
     for (int i = 0; i < SESAME_SERVO_COUNT; i++) setServoAngle(i, 90);
-    pca_dump_state("boot-pose");
+    pca_dump_state("after-boot-pose");
 
     ESP_ERROR_CHECK(example_connect());
+    pca_dump_state("after-wifi-connect");
 
     httpd_handle_t http = start_http();
     if (!http) ESP_LOGE(TAG, "HTTP server did not start");
     else       ESP_LOGI(TAG, "HTTP server listening on :80");
+    pca_dump_state("after-http-start");
 
     ESP_LOGI(TAG, "ready. try:  curl http://<ip>/pose?name=stand");
+    pca_dump_state("http-ready");
 }
