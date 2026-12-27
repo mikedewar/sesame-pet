@@ -1,4 +1,4 @@
-set(srcs "main.c")
+set(srcs "main.c" "sequences.c")
 
 set(reqs
     esp_wifi esp_netif esp_event esp_timer

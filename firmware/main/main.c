@@ -162,7 +162,9 @@ static esp_err_t init_camera(void)
 /*  PCA9685 + servo map                                         */
 /* ============================================================ */
 
-#define PCA9685_ADDR        0x40
+/* Moved off 0x40 (ES7210 codec address collision on this BSP) by bridging A5
+ * on the Waveshare PCA9685 breakout — see memory pca9685-off-0x40. */
+#define PCA9685_ADDR        0x60
 #define PCA9685_MODE1       0x00
 #define PCA9685_MODE2       0x01
 #define PCA9685_PRESCALE    0xFE
@@ -185,7 +187,10 @@ static esp_err_t init_camera(void)
 #define PULSE_MAX_US        2929
 
 #define NUM_PCA_CHANNELS    16
-#define SESAME_SERVO_COUNT  8
+
+/* sequences.h defines SESAME_SERVO_COUNT (and MOTION_* enums) — pulled in
+ * early so the arrays below sized by it don't double-define it. */
+#include "sequences.h"
 
 /* Logical ServoName → physical PCA9685 channel on this robot,
  * from docs/wiring.md. Logical 0..7 = R1 R2 L1 L2 R4 R3 L3 L4. */
@@ -211,12 +216,18 @@ static uint16_t deg_to_ticks(int deg)
 static esp_err_t pca_write8(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { reg, val };
-    return i2c_master_transmit(s_pca, buf, sizeof(buf), 1000);
+    esp_err_t r = i2c_master_transmit(s_pca, buf, sizeof(buf), 1000);
+    ESP_LOGI(TAG, "[PCA-W] reg=0x%02X val=0x%02X rc=%s",
+             reg, val, esp_err_to_name(r));
+    return r;
 }
 
 static esp_err_t pca_read8(uint8_t reg, uint8_t *out)
 {
-    return i2c_master_transmit_receive(s_pca, &reg, 1, out, 1, 500);
+    esp_err_t r = i2c_master_transmit_receive(s_pca, &reg, 1, out, 1, 500);
+    ESP_LOGI(TAG, "[PCA-R] reg=0x%02X -> 0x%02X rc=%s",
+             reg, (unsigned)(out ? *out : 0xFF), esp_err_to_name(r));
+    return r;
 }
 
 /* Read a single channel's LED_OFF 12-bit tick count; returns 0 on error. */
@@ -318,13 +329,19 @@ fail:
  * via servo-rail brownout and came back at the POR default of 0x01). */
 static esp_err_t pca_program_mode1_and_prescale(void)
 {
+    ESP_LOGI(TAG, "[PCA-INIT] >>> enter program(sleep->prescale->wake)");
     esp_err_t r;
-    if ((r = pca_write8(PCA9685_MODE1, PCA9685_MODE1_SLEEP)) != ESP_OK) return r;
+    if ((r = pca_write8(PCA9685_MODE1, PCA9685_MODE1_SLEEP)) != ESP_OK) goto done;
     uint8_t prescale = (uint8_t)lroundf(25000000.0f / (4096.0f * (float)SERVO_FREQ_HZ)) - 1;
-    if ((r = pca_write8(PCA9685_PRESCALE, prescale)) != ESP_OK) return r;
-    if ((r = pca_write8(PCA9685_MODE1, PCA9685_MODE1_WAKE)) != ESP_OK) return r;
+    if ((r = pca_write8(PCA9685_PRESCALE, prescale)) != ESP_OK) goto done;
+    if ((r = pca_write8(PCA9685_MODE1, PCA9685_MODE1_WAKE)) != ESP_OK) goto done;
     vTaskDelay(pdMS_TO_TICKS(5));
-    return ESP_OK;
+    uint8_t m1_check = 0xFF;
+    pca_read8(PCA9685_MODE1, &m1_check);
+    ESP_LOGI(TAG, "[PCA-INIT] post-wake MODE1=0x%02X (expect 0x20)", m1_check);
+done:
+    ESP_LOGI(TAG, "[PCA-INIT] <<< exit rc=%s", esp_err_to_name(r));
+    return r;
 }
 
 static esp_err_t pca_init(void)
@@ -338,8 +355,11 @@ static esp_err_t pca_init(void)
         .scl_speed_hz    = 400000,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &devcfg, &s_pca));
+    ESP_LOGI(TAG, "[PCA-INIT] device added @0x%02X", PCA9685_ADDR);
 
-    if (i2c_master_probe(bus, PCA9685_ADDR, 100) != ESP_OK) {
+    esp_err_t pr = i2c_master_probe(bus, PCA9685_ADDR, 100);
+    ESP_LOGI(TAG, "[PCA-INIT] probe rc=%s", esp_err_to_name(pr));
+    if (pr != ESP_OK) {
         ESP_LOGE(TAG, "PCA9685 not ACKing at 0x%02X", PCA9685_ADDR);
         return ESP_ERR_NOT_FOUND;
     }
@@ -353,6 +373,7 @@ static esp_err_t pca_init(void)
 
     ESP_ERROR_CHECK(pca_program_mode1_and_prescale());
     pca_dump_state("boot-post");
+    pca_dump_state("post-init-return");
     return ESP_OK;
 }
 
@@ -468,6 +489,48 @@ static void servo_write_slow(int logical_ch, int target, int ms)
         servo_write(logical_ch, a);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+}
+
+/* ============================================================ */
+/*  Pose/gait library (shared with isolation/servo_wifi harness) */
+/* ============================================================ */
+
+/* Hook required by sequences.c: logical channel 0..7 at angle 0..180. */
+void setServoAngle(uint8_t logical_ch, int angle)
+{
+    servo_write((int)logical_ch, angle);
+}
+
+/* Hook required by sequences.c: sleep ms, service any background work.
+ * No face animation on this board; plain delay. */
+void delayWithFace(uint32_t ms)
+{
+    if (!ms) return;
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+static SemaphoreHandle_t s_motion_wake;
+
+static void motion_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        if (g_current_motion == MOTION_IDLE) {
+            xSemaphoreTake(s_motion_wake, portMAX_DELAY);
+            continue;
+        }
+        int m = g_current_motion;
+        ESP_LOGI(TAG, "motion start: %s", sesame_motion_names[m]);
+        sesame_run_motion(m);
+        ESP_LOGI(TAG, "motion end:   %s", sesame_motion_names[m]);
+        if (g_current_motion == m) g_current_motion = MOTION_IDLE;
+    }
+}
+
+static void motion_set(int new_motion)
+{
+    g_current_motion = new_motion;
+    xSemaphoreGive(s_motion_wake);
 }
 
 /* ============================================================ */
@@ -1182,6 +1245,39 @@ static esp_err_t h_servo_center(httpd_req_t *req)
     return send_text(req, 200, "centered all 8 servos to 90\n");
 }
 
+/* /pose?name=wave  — dispatch a named motion from sequences.c.
+ * /pose?name=list  — list available names.
+ * /pose?name=stop  — return to idle. */
+static esp_err_t h_pose(httpd_req_t *req)
+{
+    char v[32];
+    if (!query_arg(req, "name", v, sizeof(v))) {
+        return send_text(req, 400, "usage: /pose?name=<wave|dance|walk|...|list|stop>\n");
+    }
+    if (strcasecmp(v, "list") == 0) {
+        char buf[768];
+        int off = 0;
+        for (int i = 0; i < MOTION_COUNT; i++) {
+            int n = snprintf(buf + off, sizeof(buf) - off, "%s\n", sesame_motion_names[i]);
+            if (n < 0 || n >= (int)(sizeof(buf) - off)) break;
+            off += n;
+        }
+        return send_text(req, 200, buf);
+    }
+    if (strcasecmp(v, "stop") == 0 || strcasecmp(v, "idle") == 0) {
+        motion_set(MOTION_IDLE);
+        return send_text(req, 200, "idle\n");
+    }
+    int m = sesame_motion_from_name(v);
+    if (m < 0) {
+        return send_text(req, 404, "unknown pose; try /pose?name=list\n");
+    }
+    motion_set(m);
+    char reply[64];
+    snprintf(reply, sizeof(reply), "running %s\n", sesame_motion_names[m]);
+    return send_text(req, 200, reply);
+}
+
 /* /diag           — dump PCA9685 state as JSON (and to the serial log).
  * /diag?reset=1   — issue PCA9685 software reset (general-call 0x06),
  *                   then re-run program_mode1_and_prescale, then dump.
@@ -1234,6 +1330,44 @@ static esp_err_t h_diag(httpd_req_t *req)
         esp_err_to_name(reset_rc));
     for (int i = 0; i < SESAME_SERVO_COUNT; i++) {
         n += snprintf(body + n, sizeof(body) - n, "%s%u", i ? "," : "", off[i]);
+    }
+    snprintf(body + n, sizeof(body) - n, "]}\n");
+
+    httpd_resp_set_type(req, "application/json");
+    return send_text(req, 200, body);
+}
+
+/* /raw — full PCA9685 state: MODE1, MODE2, PRESCALE, and every LED register
+ * from channel 0 through 15 (LED*_ON_L, LED*_ON_H, LED*_OFF_L, LED*_OFF_H).
+ * Useful when we suspect the chip is in a half-broken state and MODE1 alone
+ * doesn't tell the story. */
+static esp_err_t h_raw(httpd_req_t *req)
+{
+    if (xSemaphoreTake(s_pca_mutex, portMAX_DELAY) != pdTRUE) {
+        return send_text(req, 500, "mutex\n");
+    }
+
+    uint8_t m1 = 0xFF, m2 = 0xFF, pre = 0xFF;
+    pca_read8(PCA9685_MODE1,    &m1);
+    pca_read8(PCA9685_MODE2,    &m2);
+    pca_read8(PCA9685_PRESCALE, &pre);
+    uint8_t led[64];
+    for (int i = 0; i < 64; i++) {
+        uint8_t reg = (uint8_t)(PCA9685_LED0_ON_L + i);
+        if (pca_read8(reg, &led[i]) != ESP_OK) led[i] = 0xFF;
+    }
+
+    xSemaphoreGive(s_pca_mutex);
+
+    /* 64 bytes * ~4 chars each + prelude ~128 => ~400 bytes */
+    char body[640];
+    int n = snprintf(body, sizeof(body),
+        "{\"mode1\":\"0x%02X\",\"mode2\":\"0x%02X\",\"prescale\":\"0x%02X\","
+        "\"uptime_ms\":%llu,\"led_regs\":[",
+        m1, m2, pre,
+        (unsigned long long)(esp_timer_get_time() / 1000));
+    for (int i = 0; i < 64; i++) {
+        n += snprintf(body + n, sizeof(body) - n, "%s%u", i ? "," : "", led[i]);
     }
     snprintf(body + n, sizeof(body) - n, "]}\n");
 
@@ -1385,7 +1519,9 @@ static void start_http(void)
         { .uri="/servo",         .method=HTTP_GET,  .handler=h_servo_get },
         { .uri="/center",        .method=HTTP_GET,  .handler=h_servo_center },
         { .uri="/diag",          .method=HTTP_GET,  .handler=h_diag },
+        { .uri="/raw",           .method=HTTP_GET,  .handler=h_raw },
         { .uri="/battery",       .method=HTTP_GET,  .handler=h_battery },
+        { .uri="/pose",          .method=HTTP_GET,  .handler=h_pose },
     };
     for (size_t i = 0; i < sizeof(uris)/sizeof(uris[0]); i++) {
         httpd_register_uri_handler(mh, &uris[i]);
@@ -1410,6 +1546,7 @@ void app_main(void)
 
     /* I2C + IO expander first so every downstream peripheral can share them. */
     ESP_ERROR_CHECK(bsp_i2c_init());
+    /* can't dump yet — s_pca handle doesn't exist until pca_init */
     ESP_ERROR_CHECK(bsp_io_expander_init());
     ESP_LOGI(TAG, "I2C + CH32V003 up");
 
@@ -1424,21 +1561,31 @@ void app_main(void)
     /* Servos. */
     s_pca_mutex = xSemaphoreCreateMutex();
     if (pca_init() == ESP_OK) {
+        pca_dump_state("after-pca-init");
         ESP_LOGI(TAG, "PCA9685 up; easing into STAND pose");
         for (int i = 0; i < SESAME_SERVO_COUNT; i++) {
             servo_write(i, STAND_ANGLES[i]);
             vTaskDelay(pdMS_TO_TICKS(20));
         }
+        pca_dump_state("after-stand-loop");
     } else {
         ESP_LOGE(TAG, "PCA9685 init FAILED (continuing without servos)");
     }
+
+    /* Motion worker: idle until /pose?name=… fires. */
+    s_motion_wake = xSemaphoreCreateBinary();
+    g_current_motion = MOTION_IDLE;
+    xTaskCreate(motion_task, "motion", 4096, NULL, 4, NULL);
 
     /* Mic always-on (no AFE, no wake-word; safe alongside camera). */
     s_mic_lock = xSemaphoreCreateMutex();
     s_mic_active_sem = xSemaphoreCreateBinary();
     xSemaphoreGive(s_mic_active_sem);
     if (mic_open() == ESP_OK) {
+        pca_dump_state("after-mic-open");
         xTaskCreatePinnedToCore(mic_reader_task, "mic", 8192, NULL, 7, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        pca_dump_state("after-mic-task");
     } else {
         ESP_LOGE(TAG, "mic open FAILED (continuing without audio)");
     }
@@ -1447,18 +1594,26 @@ void app_main(void)
     if (init_camera() != ESP_OK) {
         ESP_LOGE(TAG, "camera init FAILED (continuing)");
     }
+    pca_dump_state("after-camera");
 
     /* Sonar. */
     s_sonar_lock = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(sonar_task, "sonar", 4096, NULL, 5, NULL, 1);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    pca_dump_state("after-sonar-task");
 
     /* Battery sampler. */
     xTaskCreate(battery_task, "bat", 4096, NULL, 4, NULL);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    pca_dump_state("after-battery-task");
 
     /* Wi-Fi last so the rest is already serviceable when STA associates. */
     ESP_ERROR_CHECK(example_connect());
+    pca_dump_state("after-wifi-connect");
 
     start_http();
+    pca_dump_state("after-http-start");
 
     ESP_LOGI(TAG, "sesame ready");
+    pca_dump_state("http-ready");
 }
